@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - agy/ts-kernel
   pull_request:
 
 permissions:
@@ -28,7 +29,8 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: ${{ matrix.node-version }}
-          # The package has no dependencies and no lockfile: nothing to install and nothing to cache.
-          package-manager-cache: false
+          cache: npm
 
+      - run: npm ci
+      - run: npm run check
       - run: npm pack --dry-run
