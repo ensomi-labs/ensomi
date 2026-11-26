@@ -237,10 +237,39 @@ module kernel {
     { doc: afterSpans, touchedSeg: hitSegIds.size() > 0 or hitSpanIds.size() > 0 }
   }
 
+  pure def hasAuthKind(
+    challenges: Set[QChallenge],
+    auths: Set[QChallenge],
+    kind: ChallengeKind,
+    entityId: int,
+    facet: SoundFacet,
+    ignoreFacet: bool
+  ): bool = {
+    challenges.exists(c =>
+      c.kind == kind
+      and c.entityId == entityId
+      and (ignoreFacet or c.facet == facet)
+      and auths.contains(c)
+    )
+  }
+
+  pure def clearOnlyChallenge(
+    challenges: Set[QChallenge],
+    auths: Set[QChallenge],
+    entityId: int,
+    facet: SoundFacet,
+    ignoreFacet: bool
+  ): bool = {
+    hasAuthKind(challenges, auths, ClearVerdict, entityId, facet, ignoreFacet)
+    and not(hasAuthKind(challenges, auths, ConfirmReplacement, entityId, facet, ignoreFacet))
+  }
+
   pure def applySingleOp(
     state: { ok: bool, doc: DocSnapshot, minDirty: int },
     op: QOp,
-    isUser: bool
+    isUser: bool,
+    challenges: Set[QChallenge],
+    auths: Set[QChallenge]
   ): { ok: bool, doc: DocSnapshot, minDirty: int } = {
     if (not(state.ok)) {
       state
@@ -256,9 +285,11 @@ module kernel {
           if (not(validPos and validSound and idOk)) {
             { ...state, ok: false }
           } else {
-            val prevVerdict =
-              if (d.beats.keys().contains(p.id)) d.beats.get(p.id).verdict else Unverified
-            val nextVerdict = if (p.verdict != Unverified) p.verdict else prevVerdict
+            val existed = d.beats.keys().contains(p.id)
+            val prevVerdict = if (existed) d.beats.get(p.id).verdict else Unverified
+            val mod = existed and (d.beats.get(p.id).atUs != p.atUs or d.beats.get(p.id).boundSoundId != p.boundSoundId)
+            val cleared = not(isUser) and mod and isHumanVerified(prevVerdict) and clearOnlyChallenge(challenges, auths, p.id, Occurrence, true)
+            val nextVerdict = if (p.verdict != Unverified) p.verdict else if (cleared) Unverified else prevVerdict
             val updatedBeat: QBeat = {
               id: p.id,
               atUs: p.atUs,
@@ -268,8 +299,10 @@ module kernel {
               rev: d.nextRev,
             }
             val d1 = { ...d, beats: d.beats.put(p.id, updatedBeat), nextRev: d.nextRev + 1 }
-            val reopened = if (isUser) reopenOverlappingApprovals(d1, p.atUs, p.atUs) else { doc: d1, touchedSeg: false }
-            val lvl = if (reopened.touchedSeg and 4 < state.minDirty) 4 else if (5 < state.minDirty) 5 else state.minDirty
+            val rPrev = if (isUser and existed and d.beats.get(p.id).atUs != p.atUs) reopenOverlappingApprovals(d1, d.beats.get(p.id).atUs, d.beats.get(p.id).atUs) else { doc: d1, touchedSeg: false }
+            val reopened = if (isUser) reopenOverlappingApprovals(rPrev.doc, p.atUs, p.atUs) else { doc: d1, touchedSeg: false }
+            val touched = rPrev.touchedSeg or reopened.touchedSeg
+            val lvl = if (touched and 4 < state.minDirty) 4 else if (5 < state.minDirty) 5 else state.minDirty
             { ok: true, doc: reopened.doc, minDirty: lvl }
           }
         }
@@ -323,21 +356,23 @@ module kernel {
           if (not(validPos and idOk)) {
             { ...state, ok: false }
           } else {
-            val prevVerdict =
-              if (d.unbeats.keys().contains(p.id)) d.unbeats.get(p.id).verdict else Unverified
-            val prevReplaces =
-              if (d.unbeats.keys().contains(p.id)) d.unbeats.get(p.id).replacesBeatId else p.replacesBeatId
+            val existed = d.unbeats.keys().contains(p.id)
+            val prevVerdict = if (existed) d.unbeats.get(p.id).verdict else Unverified
+            val prevReplaces = if (existed) d.unbeats.get(p.id).replacesBeatId else p.replacesBeatId
+            val cleared = not(isUser) and existed and d.unbeats.get(p.id).atUs != p.atUs and isHumanVerified(prevVerdict) and clearOnlyChallenge(challenges, auths, p.id, Occurrence, true)
             val u: QUnbeat = {
               id: p.id,
               atUs: p.atUs,
               origin: p.origin,
-              verdict: if (p.verdict != Unverified) p.verdict else prevVerdict,
+              verdict: if (p.verdict != Unverified) p.verdict else if (cleared) Unverified else prevVerdict,
               replacesBeatId: prevReplaces,
               rev: d.nextRev,
             }
             val d1 = { ...d, unbeats: d.unbeats.put(p.id, u), nextRev: d.nextRev + 1 }
-            val reopened = if (isUser) reopenOverlappingApprovals(d1, p.atUs, p.atUs) else { doc: d1, touchedSeg: false }
-            val lvl = if (reopened.touchedSeg and 4 < state.minDirty) 4 else if (5 < state.minDirty) 5 else state.minDirty
+            val rPrev = if (isUser and existed and d.unbeats.get(p.id).atUs != p.atUs) reopenOverlappingApprovals(d1, d.unbeats.get(p.id).atUs, d.unbeats.get(p.id).atUs) else { doc: d1, touchedSeg: false }
+            val reopened = if (isUser) reopenOverlappingApprovals(rPrev.doc, p.atUs, p.atUs) else { doc: d1, touchedSeg: false }
+            val touched = rPrev.touchedSeg or reopened.touchedSeg
+            val lvl = if (touched and 4 < state.minDirty) 4 else if (5 < state.minDirty) 5 else state.minDirty
             { ok: true, doc: reopened.doc, minDirty: lvl }
           }
         }
@@ -349,19 +384,31 @@ module kernel {
           if (not(validRange and idOk)) {
             { ...state, ok: false }
           } else {
-            val prevFacets =
-              if (d.sounds.keys().contains(p.id)) d.sounds.get(p.id).verifiedFacets else Set()
+            val existed = d.sounds.keys().contains(p.id)
+            val prevFacets = if (existed) d.sounds.get(p.id).verifiedFacets else Set()
+            val survivedFacets =
+              if (not(isUser) and existed) {
+                val prevS = d.sounds.get(p.id)
+                prevFacets.filter(f => {
+                  val fMod =
+                    if (f == Anchor or f == Occurrence) p.startUs != prevS.startUs
+                    else if (f == SpanFacet) (p.endUs != prevS.endUs or p.endEstimated != prevS.endEstimated)
+                    else false
+                  not(fMod and not(p.verifiedFacets.contains(f)) and clearOnlyChallenge(challenges, auths, p.id, f, false))
+                })
+              } else prevFacets
             val s: QSound = {
               id: p.id,
               startUs: p.startUs,
               endUs: p.endUs,
               endEstimated: p.endEstimated,
               origin: p.origin,
-              verifiedFacets: prevFacets.union(p.verifiedFacets),
+              verifiedFacets: survivedFacets.union(p.verifiedFacets),
               rev: d.nextRev,
             }
             val d1 = { ...d, sounds: d.sounds.put(p.id, s), nextRev: d.nextRev + 1 }
-            val reopened = if (isUser) reopenOverlappingApprovals(d1, p.startUs, p.endUs) else { doc: d1, touchedSeg: false }
+            val rPrev = if (isUser and existed and (d.sounds.get(p.id).startUs != p.startUs or d.sounds.get(p.id).endUs != p.endUs)) reopenOverlappingApprovals(d1, d.sounds.get(p.id).startUs, d.sounds.get(p.id).endUs) else { doc: d1, touchedSeg: false }
+            val reopened = if (isUser) reopenOverlappingApprovals(rPrev.doc, p.startUs, p.endUs) else { doc: d1, touchedSeg: false }
             val lvl = if (3 < state.minDirty) 3 else state.minDirty
             { ok: true, doc: reopened.doc, minDirty: lvl }
           }
@@ -457,7 +504,8 @@ module kernel {
               } else if (p.atUs == bnd.atUs) {
                 state
               } else {
-                val nextVerdict = if (p.verdict != Unverified) p.verdict else bnd.verdict
+                val cleared = not(isUser) and isHumanVerified(bnd.verdict) and clearOnlyChallenge(challenges, auths, p.id, Occurrence, true)
+                val nextVerdict = if (p.verdict != Unverified) p.verdict else if (cleared) Unverified else bnd.verdict
                 val nextSegs = d.segments
                   .put(lId, { ...lSeg, endUs: p.atUs, approved: if (isUser) false else lSeg.approved, rev: d.nextRev + 1 })
                   .put(rId, { ...rSeg, startUs: p.atUs, approved: if (isUser) false else rSeg.approved, rev: d.nextRev + 2 })
@@ -601,18 +649,50 @@ module kernel {
     }
   }
 
-  pure def hasAuthorizedChallenge(
+  pure def checkOfferAuthority(before: DocSnapshot, after: DocSnapshot): bool = {
+    val beatsAuth = after.beats.keys().forall(id => {
+      val nb = after.beats.get(id)
+      val existed = before.beats.keys().contains(id)
+      (nb.origin == User implies (existed and before.beats.get(id).origin == User))
+      and (isHumanVerified(nb.verdict) implies (existed and isHumanVerified(before.beats.get(id).verdict)))
+    })
+    val unbeatsAuth = after.unbeats.keys().forall(id => {
+      val nu = after.unbeats.get(id)
+      val existed = before.unbeats.keys().contains(id)
+      (nu.origin == User implies (existed and before.unbeats.get(id).origin == User))
+      and (isHumanVerified(nu.verdict) implies (existed and isHumanVerified(before.unbeats.get(id).verdict)))
+    })
+    val bndsAuth = after.boundaries.keys().forall(id => {
+      val nb = after.boundaries.get(id)
+      val existed = before.boundaries.keys().contains(id)
+      (nb.origin == User implies (existed and before.boundaries.get(id).origin == User))
+      and (isHumanVerified(nb.verdict) implies (existed and isHumanVerified(before.boundaries.get(id).verdict)))
+    })
+    val soundsAuth = after.sounds.keys().forall(id => {
+      val ns = after.sounds.get(id)
+      val existed = before.sounds.keys().contains(id)
+      (ns.origin == User implies (existed and before.sounds.get(id).origin == User))
+      and ns.verifiedFacets.forall(f => existed and before.sounds.get(id).verifiedFacets.contains(f))
+    })
+    val segsAuth = after.segments.keys().forall(id =>
+      after.segments.get(id).approved implies (before.segments.keys().contains(id) and before.segments.get(id).approved)
+    )
+    val spansAuth = after.spans.keys().forall(id =>
+      after.spans.get(id).approved implies (before.spans.keys().contains(id) and before.spans.get(id).approved)
+    )
+    before.audioEpoch == after.audioEpoch and beatsAuth and unbeatsAuth and bndsAuth and soundsAuth and segsAuth and spansAuth
+  }
+
+  pure def authOk(
     challenges: Set[QChallenge],
     auths: Set[QChallenge],
-    entityId: int,
-    facet: SoundFacet,
+    id: int,
+    afterVerified: bool,
+    f: SoundFacet,
     ignoreFacet: bool
   ): bool = {
-    challenges.exists(c =>
-      c.entityId == entityId
-      and (ignoreFacet or c.facet == facet)
-      and auths.contains(c)
-    )
+    hasAuthKind(challenges, auths, ConfirmReplacement, id, f, ignoreFacet)
+    or (not(afterVerified) and hasAuthKind(challenges, auths, ClearVerdict, id, f, ignoreFacet))
   }
 
   // Postcondition Law 1: Unchallenged human Verdict & SoundFacet invariance on offer commits
@@ -626,65 +706,68 @@ module kernel {
       val b = before.beats.get(id)
       if (not(isHumanVerified(b.verdict))) true
       else {
+        val afterEx = after.beats.keys().contains(id)
         val unchanged =
-          after.beats.keys().contains(id)
+          afterEx
           and after.beats.get(id).atUs == b.atUs
           and after.beats.get(id).boundSoundId == b.boundSoundId
           and after.beats.get(id).verdict == b.verdict
-        unchanged or hasAuthorizedChallenge(challenges, auths, id, Occurrence, true)
+        unchanged or authOk(challenges, auths, id, afterEx and isHumanVerified(after.beats.get(id).verdict), Occurrence, true)
       }
     })
     val unbeatsOk = before.unbeats.keys().forall(id => {
       val u = before.unbeats.get(id)
       if (not(isHumanVerified(u.verdict))) true
       else {
+        val afterEx = after.unbeats.keys().contains(id)
         val unchanged =
-          after.unbeats.keys().contains(id)
+          afterEx
           and after.unbeats.get(id).atUs == u.atUs
           and after.unbeats.get(id).verdict == u.verdict
-        unchanged or hasAuthorizedChallenge(challenges, auths, id, Occurrence, true)
+        unchanged or authOk(challenges, auths, id, afterEx and isHumanVerified(after.unbeats.get(id).verdict), Occurrence, true)
       }
     })
     val boundsOk = before.boundaries.keys().forall(id => {
       val bnd = before.boundaries.get(id)
       if (not(isHumanVerified(bnd.verdict))) true
       else {
+        val afterEx = after.boundaries.keys().contains(id)
         val unchanged =
-          after.boundaries.keys().contains(id)
+          afterEx
           and after.boundaries.get(id).atUs == bnd.atUs
           and after.boundaries.get(id).verdict == bnd.verdict
-        unchanged or hasAuthorizedChallenge(challenges, auths, id, Occurrence, true)
+        unchanged or authOk(challenges, auths, id, afterEx and isHumanVerified(after.boundaries.get(id).verdict), Occurrence, true)
       }
     })
     val soundsOk = before.sounds.keys().forall(id => {
       val s = before.sounds.get(id)
       if (s.verifiedFacets.size() == 0) true
       else if (not(after.sounds.keys().contains(id))) {
-        s.verifiedFacets.forall(f => hasAuthorizedChallenge(challenges, auths, id, f, false))
+        s.verifiedFacets.forall(f => authOk(challenges, auths, id, false, f, false))
       } else {
         val a = after.sounds.get(id)
         val anchorOk =
           if (s.verifiedFacets.contains(Anchor) or s.verifiedFacets.contains(Occurrence)) {
             (a.startUs == s.startUs and a.verifiedFacets.contains(Anchor) == s.verifiedFacets.contains(Anchor) and a.verifiedFacets.contains(Occurrence) == s.verifiedFacets.contains(Occurrence))
             or (
-              (not(s.verifiedFacets.contains(Anchor)) or hasAuthorizedChallenge(challenges, auths, id, Anchor, false))
-              and (not(s.verifiedFacets.contains(Occurrence)) or hasAuthorizedChallenge(challenges, auths, id, Occurrence, false))
+              (not(s.verifiedFacets.contains(Anchor)) or authOk(challenges, auths, id, a.verifiedFacets.contains(Anchor), Anchor, false))
+              and (not(s.verifiedFacets.contains(Occurrence)) or authOk(challenges, auths, id, a.verifiedFacets.contains(Occurrence), Occurrence, false))
             )
           } else true
         val spanOk =
           if (s.verifiedFacets.contains(SpanFacet)) {
-            (a.endUs == s.endUs and a.verifiedFacets.contains(SpanFacet))
-            or hasAuthorizedChallenge(challenges, auths, id, SpanFacet, false)
+            (a.endUs == s.endUs and a.endEstimated == s.endEstimated and a.verifiedFacets.contains(SpanFacet))
+            or authOk(challenges, auths, id, a.verifiedFacets.contains(SpanFacet), SpanFacet, false)
           } else true
         val voiceOk =
           if (s.verifiedFacets.contains(Voice)) {
             a.verifiedFacets.contains(Voice)
-            or hasAuthorizedChallenge(challenges, auths, id, Voice, false)
+            or authOk(challenges, auths, id, a.verifiedFacets.contains(Voice), Voice, false)
           } else true
         anchorOk and spanOk and voiceOk
       }
     })
-    beatsOk and unbeatsOk and boundsOk and soundsOk
+    checkOfferAuthority(before, after) and beatsOk and unbeatsOk and boundsOk and soundsOk
   }
 
   // Postcondition Law 2: Keep musical-projection invariance on offer commits
@@ -759,6 +842,8 @@ module kernel {
       else {
         after.segments.keys().contains(sid)
         and after.segments.get(sid).approved
+        and after.segments.get(sid).startUs == seg.startUs
+        and after.segments.get(sid).endUs == seg.endUs
         and sameIntervalProjection(before, after, seg.startUs, seg.endUs)
       }
     })
@@ -768,6 +853,9 @@ module kernel {
       else {
         after.spans.keys().contains(spId)
         and after.spans.get(spId).approved
+        and after.spans.get(spId).policy == KeepPolicy
+        and after.spans.get(spId).startUs == sp.startUs
+        and after.spans.get(spId).endUs == sp.endUs
         and sameIntervalProjection(before, after, sp.startUs, sp.endUs)
       }
     })
@@ -828,7 +916,7 @@ module kernel {
       { ok: false, doc: doc, minDirty: 7 }
     } else {
       val res = tx.ops.foldl({ ok: true, doc: doc, minDirty: 7 }, (st, op) =>
-        applySingleOp(st, op, not(tx.isOffer))
+        applySingleOp(st, op, not(tx.isOffer), tx.challenges, tx.authorizations)
       )
       if (not(res.ok)) {
         { ok: false, doc: doc, minDirty: 7 }

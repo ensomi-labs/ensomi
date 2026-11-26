@@ -95,13 +95,7 @@ export function createKernelViews(
     }
     for (const u of Array.from(unbeats.values()).sort((a, b) => a.atUs - b.atUs)) {
       const excl = u.exclusionUs ?? DEFAULT_UNBEAT_EXCLUSION_US;
-      ir.push({
-        form: "forbid",
-        variable: "pulse_exists",
-        target: "beat",
-        range: { startUs: us(Math.max(0, u.atUs - excl)), endUs: us(Math.min(maxUs, u.atUs + excl)) },
-        sourceId: u.id,
-      });
+      ir.push({ form: "forbid", variable: "pulse_exists", target: "beat", range: { startUs: us(Math.max(0, u.atUs - excl)), endUs: us(Math.min(maxUs, u.atUs + excl)) }, sourceId: u.id });
     }
     return ir;
   });
@@ -116,24 +110,12 @@ export function createKernelViews(
     for (const snd of sounds) {
       const t = us(primarySoundTimeUs(snd));
       while (bi + 1 < beats.length && beats[bi + 1]!.atUs <= t) bi += 1;
-      const left = beats[bi];
-      const right = beats[bi + 1];
-      const chosen =
-        left !== undefined && right !== undefined && Math.abs(t - right.atUs) < Math.abs(t - left.atUs)
-          ? right
-          : left;
-      if (chosen === undefined) {
-        out.push({ soundId: snd.id, soundAtUs: t, offGrid: true });
-      } else {
+      const [left, right] = [beats[bi], beats[bi + 1]];
+      const chosen = left !== undefined && right !== undefined && Math.abs(t - right.atUs) < Math.abs(t - left.atUs) ? right : left;
+      if (chosen === undefined) out.push({ soundId: snd.id, soundAtUs: t, offGrid: true });
+      else {
         const residualUs = t - chosen.atUs;
-        out.push({
-          soundId: snd.id,
-          soundAtUs: t,
-          slotBeatId: chosen.id,
-          slotAtUs: chosen.atUs,
-          residualUs,
-          offGrid: Math.abs(residualUs) > DEFAULT_GRID_TOLERANCE_US,
-        });
+        out.push({ soundId: snd.id, soundAtUs: t, slotBeatId: chosen.id, slotAtUs: chosen.atUs, residualUs, offGrid: Math.abs(residualUs) > DEFAULT_GRID_TOLERANCE_US });
       }
     }
     return out;
@@ -149,8 +131,7 @@ export function createKernelViews(
       if (seg.regime === "break") continue;
       const sb = beats.filter((b) => b.atUs >= seg.startUs && b.atUs <= seg.endUs);
       if (sb.length < 2) continue;
-      const first = sb[0]!;
-      const last = sb[sb.length - 1]!;
+      const [first, last] = [sb[0]!, sb[sb.length - 1]!];
       if (last.atUs <= first.atUs) continue;
 
       if (seg.regime === "free" || seg.kinematics === "rubato") {
@@ -158,19 +139,8 @@ export function createKernelViews(
         continue;
       }
       if (seg.kinematics === "ramp") {
-        const startPeriodUs = sb[1]!.atUs - first.atUs;
-        const endPeriodUs = last.atUs - sb[sb.length - 2]!.atUs;
-        points.push({
-          kind: "ramp",
-          atUs: first.atUs,
-          endUs: last.atUs,
-          startPeriodUs,
-          endPeriodUs,
-          bpm: (60 * US_PER_SEC) / startPeriodUs,
-          endBpm: (60 * US_PER_SEC) / endPeriodUs,
-          intervalCount: sb.length - 1,
-          segmentId: seg.id,
-        });
+        const [startPeriodUs, endPeriodUs] = [sb[1]!.atUs - first.atUs, last.atUs - sb[sb.length - 2]!.atUs];
+        points.push({ kind: "ramp", atUs: first.atUs, endUs: last.atUs, startPeriodUs, endPeriodUs, bpm: (60 * US_PER_SEC) / startPeriodUs, endBpm: (60 * US_PER_SEC) / endPeriodUs, intervalCount: sb.length - 1, segmentId: seg.id });
         continue;
       }
 
@@ -226,18 +196,13 @@ export function createKernelViews(
       }
     }
     for (const c of constraintsView()) {
-      if ((c.form === "clamp" || c.form === "observe") && c.staleBinding === true) {
+      if ((c.form === "clamp" || c.form === "observe") && c.variable === "sound_binding" && c.staleBinding === true) {
         troubleSpans.push({ range: c.range, reason: "stale_binding", severity: 90, relatedIds: [c.sourceId] });
       }
     }
     const offGrid = gridFitView().filter((r) => r.offGrid);
     if (offGrid.length > 0) {
-      troubleSpans.push({
-        range: { startUs: offGrid[0]!.soundAtUs, endUs: offGrid[offGrid.length - 1]!.soundAtUs },
-        reason: "unexplained_sounds",
-        severity: 70,
-        relatedIds: offGrid.map((r) => r.soundId),
-      });
+      troubleSpans.push({ range: { startUs: offGrid[0]!.soundAtUs, endUs: offGrid[offGrid.length - 1]!.soundAtUs }, reason: "unexplained_sounds", severity: 70, relatedIds: offGrid.map((r) => r.soundId) });
     }
     for (const seg of segmentsView()) {
       if (seg.regime === "auto" && seg.kinematics === "unknown" && seg.approval === undefined) {

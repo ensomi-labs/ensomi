@@ -12,10 +12,12 @@ export type OfferStatus = "pending" | "accepted" | "superseded" | "rejected";
 export type TempoPointKind = "steady" | "ramp" | "free_pulse" | "fermata_hold";
 
 export interface SignalTrigger { readonly lane: SignalLane; readonly scope: RangeUs; readonly reason: string }
+export interface RangeReadEntry { readonly kind: "beats" | "sounds" | "segments"; readonly range: RangeUs; readonly signature: string }
 export interface ReadStamp {
   readonly audioEpoch: number;
   readonly layers: Partial<Record<LayerName, Revision>>;
   readonly entities: Readonly<Record<string, Revision>>;
+  readonly ranges?: readonly RangeReadEntry[];
 }
 export interface OfferChallenge { readonly kind: ChallengeKind; readonly entityId: string; readonly facet?: SoundFacet; readonly reason?: string }
 export interface ChallengeAuthorization { readonly kind: ChallengeKind; readonly entityId: string; readonly facet?: SoundFacet }

@@ -5,9 +5,13 @@ import {
   DagScheduler,
   KernelError,
   createKernelSession,
+  entityId,
+  isStampStale,
   rangeUs,
+  revision,
   sampleIndex,
   sampleToUs,
+  txId,
   us,
   usToNearestSample,
 } from "../src/index.ts";
@@ -245,5 +249,220 @@ describe("Ensomi 4-Pillar Calculation Kernel", () => {
 
     assert.ok(elapsedMs < 20, `Expected < 20ms (target < 5ms), got ${elapsedMs.toFixed(2)}ms`);
     console.log(`  [perf] 10-min track (1,500 beats, 3,000 sounds) edit + 5-view sync: ${elapsedMs.toFixed(3)} ms`);
+  });
+
+  it("enforces offer epistemic authority and distinguishes clear_verdict vs confirm_replacement challenges", () => {
+    const s = createKernelSession();
+    s.bindAudio({ audioHash: "auth", sampleRateHz: 48_000, sampleCount: sampleIndex(48_000), durationUs: us(1_000_000) });
+    const rootSegId = s.views.segmentsView()[0]!.id;
+    const b1 = s.placeBeat({ atUs: us(200_000) });
+    s.confirm({ kind: "beat", id: b1.id });
+    const bUnverified = s.placeBeat({ atUs: us(350_000) });
+    s.clearVerdict({ kind: "beat", id: bUnverified.id });
+    const snd = s.placeSound({ startUs: us(500_000), endUs: us(700_000), voiceGroupId: "lead" });
+    s.confirm({ kind: "sound", id: snd.id, facet: "voice" });
+    const bnd = s.placeBoundary({ atUs: us(800_000) });
+    s.confirm({ kind: "boundary", id: bnd.id });
+
+    const { stamp } = s.withReadTracking((r) => [r.beat(b1.id), r.beat(bUnverified.id), r.sound(snd.id), r.boundary(bnd.id), r.segment(rootSegId)]);
+    const illegalOffers = s.publishOffers([
+      { batchId: "ill", alternativeGroup: "i1", readStamp: stamp, delta: { ops: [{ kind: "bind_audio", audio: { audioHash: "x", sampleRateHz: 48_000, sampleCount: sampleIndex(48_000), durationUs: us(1_000_000) }, rootSegmentId: entityId("segment", "s_illegal") }] } },
+      { batchId: "ill", alternativeGroup: "i2", readStamp: stamp, delta: { ops: [{ kind: "reset_entities", rootSegmentId: entityId("segment", "s_reset") }] } },
+      { batchId: "ill", alternativeGroup: "i3", readStamp: stamp, delta: { ops: [{ kind: "upsert_beat", id: entityId("beat", "b_user"), atUs: us(120_000), origin: "user" }] } },
+      { batchId: "ill", alternativeGroup: "i4", readStamp: stamp, delta: { ops: [{ kind: "update_segment", id: bnd.leftSegmentId, approval: { id: entityId("approval", "forged"), txId: txId(99), createdAtRev: revision(1) } }] } },
+      { batchId: "ill", alternativeGroup: "i5", readStamp: stamp, delta: { ops: [{ kind: "upsert_span", id: entityId("span", "sp_forged"), startUs: us(0), endUs: us(100_000), policy: "keep", approval: { id: entityId("approval", "forged2"), txId: txId(99), createdAtRev: revision(1) } }] } },
+      { batchId: "ill", alternativeGroup: "i6", readStamp: stamp, delta: { ops: [{ kind: "upsert_beat", id: bUnverified.id, atUs: us(360_000), origin: "model", verdictKind: "confirmed" }] } },
+      { batchId: "ill", alternativeGroup: "i7", readStamp: stamp, delta: { ops: [{ kind: "upsert_sound", id: snd.id, startUs: us(500_000), endUs: us(680_000), endKind: "observed", origin: "model", anchors: [{ role: "transient_attack", atUs: us(500_000) }], confirmFacet: "span" }] } },
+    ]);
+    for (const o of illegalOffers) {
+      assert.equal(s.validateOffer(o.id).valid, false);
+      assert.throws(() => s.acceptOffer(o.id), (e: unknown) => e instanceof KernelError && e.code === "INVALID_OPERATION");
+    }
+
+    // clear_verdict clears human verdict on modified beat/sound/boundary, while forged verdictKind under clear_verdict is rejected
+    const chOffers = s.publishOffers([
+      {
+        batchId: "ch", alternativeGroup: "c_forged", readStamp: stamp,
+        challenges: [{ kind: "clear_verdict", entityId: b1.id }],
+        delta: { ops: [{ kind: "upsert_beat", id: b1.id, atUs: us(215_000), origin: "model", verdictKind: "confirmed" }] },
+      },
+      {
+        batchId: "ch", alternativeGroup: "c_clear", readStamp: stamp,
+        challenges: [
+          { kind: "clear_verdict", entityId: b1.id },
+          { kind: "clear_verdict", entityId: snd.id, facet: "anchor" },
+          { kind: "clear_verdict", entityId: bnd.id },
+        ],
+        delta: {
+          ops: [
+            { kind: "upsert_beat", id: b1.id, atUs: us(215_000), origin: "model" },
+            { kind: "upsert_sound", id: snd.id, startUs: us(520_000), endUs: us(700_000), endKind: "estimated", origin: "model", anchors: [{ role: "transient_attack", atUs: us(520_000) }] },
+            { kind: "move_boundary", id: bnd.id, atUs: us(820_000) },
+          ],
+        },
+      },
+    ]);
+    assert.throws(
+      () => s.acceptOffer(chOffers[0]!.id, [{ kind: "clear_verdict", entityId: b1.id }]),
+      (e: unknown) => e instanceof KernelError && e.code === "PROTECTED_VERIFIED",
+    );
+    s.acceptOffer(chOffers[1]!.id, [
+      { kind: "clear_verdict", entityId: b1.id },
+      { kind: "clear_verdict", entityId: snd.id, facet: "anchor" },
+      { kind: "clear_verdict", entityId: bnd.id },
+    ]);
+    assert.equal(s.getState().beats.get(b1.id)!.atUs, 215_000);
+    assert.equal(s.getState().beats.get(b1.id)!.verdict, undefined);
+    assert.equal(s.getState().sounds.get(snd.id)!.verdicts?.anchor, undefined);
+    assert.equal(s.getState().sounds.get(snd.id)!.verdicts?.voice?.kind, "confirmed");
+    assert.equal(s.getState().boundaries.get(bnd.id)!.verdict, undefined);
+  });
+
+  it("tracks empty and regional range reads in ReadStamp without invalidating on out-of-range edits", () => {
+    const s = createKernelSession();
+    s.bindAudio({ audioHash: "rng", sampleRateHz: 48_000, sampleCount: sampleIndex(48_000), durationUs: us(1_000_000) });
+
+    const { result: initialBeats, stamp: emptyRangeStamp } = s.withReadTracking((r) => r.beatsInRange(rangeUs(200_000, 400_000)));
+    assert.equal(initialBeats.length, 0);
+    assert.equal(emptyRangeStamp.ranges?.length, 1);
+
+    // Placing a beat outside [200ms, 400ms] keeps regional stamp fresh
+    const farBeat = s.placeBeat({ atUs: us(750_000) });
+    assert.equal(isStampStale(emptyRangeStamp, s.getState()), false);
+
+    // Moving that beat INTO [200ms, 400ms] invalidates the empty-range stamp
+    s.move({ kind: "beat", id: farBeat.id, atUs: us(300_000) });
+    assert.equal(isStampStale(emptyRangeStamp, s.getState()), true);
+
+    const [staleOffer] = s.publishOffers([{
+      batchId: "rb", alternativeGroup: "rg", readStamp: emptyRangeStamp,
+      delta: { ops: [{ kind: "upsert_beat", id: entityId("beat", "b_reg"), atUs: us(250_000), origin: "model" }] },
+    }]);
+    assert.equal(s.validateOffer(staleOffer!.id).code, "STALE_OFFER");
+  });
+
+  it("retains upstream ReadStamp across shared in-flight subscribers and subsequent DAG cache hits", async () => {
+    let resolveEvidence!: () => void;
+    const s = createKernelSession();
+    s.bindAudio({ audioHash: "stamp_dag", sampleRateHz: 48_000, sampleCount: sampleIndex(48_000), durationUs: us(1_000_000) });
+
+    const sched = new DagScheduler({
+      initialEpoch: s.getState().audioEpoch,
+      initialAudioHash: "stamp_dag",
+      handlers: {
+        evidence: ({ reader }) => {
+          reader.audio();
+          reader.beatsInRange(rangeUs(0, 150_000));
+          return new Promise((resolve) => {
+            resolveEvidence = () => resolve({ audioHash: "stamp_dag", durationUs: us(1_000_000), frameCount: 32 });
+          });
+        },
+        landmarks: () => [{ role: "transient_attack", atUs: us(250_000), confidence: 0.95 }],
+      },
+    });
+
+    const heavy = sched.schedule({
+      lane: "heavy_recompute", scope: rangeUs(0, 1_000_000), scopeKey: "global",
+      withReadTracking: (fn) => s.withReadTracking(fn), getConstraints: () => s.views.constraintsView(),
+    });
+    const microJoin = sched.schedule({
+      lane: "micro_assist", scope: rangeUs(200_000, 300_000), scopeKey: "local1",
+      withReadTracking: (fn) => s.withReadTracking(fn), getConstraints: () => s.views.constraintsView(),
+    });
+    sched.cancelLane("heavy_recompute", "global");
+    resolveEvidence();
+
+    const [, joinRes] = await Promise.all([heavy, microJoin]);
+    assert.ok(joinRes.readStamp.layers.audio !== undefined);
+    assert.equal(joinRes.readStamp.ranges?.length, 1);
+
+    // Subsequent run hits cached evidence and must still inherit evidence's ReadStamp
+    const cacheHitRes = await sched.schedule({
+      lane: "micro_assist", scope: rangeUs(400_000, 500_000), scopeKey: "local2",
+      withReadTracking: (fn) => s.withReadTracking(fn), getConstraints: () => s.views.constraintsView(),
+    });
+    assert.ok(cacheHitRes.readStamp.layers.audio !== undefined);
+    assert.equal(cacheHitRes.readStamp.ranges?.length, 1);
+    assert.equal(isStampStale(cacheHitRes.readStamp, s.getState()), false);
+    s.placeBeat({ atUs: us(100_000) });
+    assert.equal(isStampStale(cacheHitRes.readStamp, s.getState()), true);
+  });
+
+  it("harmonizes revisions semantically on retract despite shifted atRev, createdAtRev, and priorRevision", () => {
+    const s = createKernelSession();
+    s.bindAudio({ audioHash: "ret", sampleRateHz: 48_000, sampleCount: sampleIndex(48_000), durationUs: us(1_000_000) });
+
+    const early = s.placeBeat({ atUs: us(100_000) });
+    const split = s.placeBoundary({ atUs: us(500_000) });
+    const bKept = s.placeBeat({ atUs: us(700_000) });
+    s.confirm({ kind: "beat", id: bKept.id });
+    const bConv = s.placeBeat({ atUs: us(800_000) });
+    const uConv = s.beatToUnbeat({ beatId: bConv.id });
+    s.keep({ kind: "segment", segmentId: split.rightSegmentId });
+    const spKeep = s.keep({ kind: "span", startUs: us(600_000), endUs: us(900_000) });
+
+    const before = s.getState();
+    const bRev = before.beats.get(bKept.id)!.revision;
+    const uBefore = before.unbeats.get(uConv.unbeatId)!;
+    const segRev = before.segments.get(split.rightSegmentId)!.revision;
+    const spRev = before.spans.get(spKeep.id)!.revision;
+
+    s.retract(early.txId);
+    const after = s.getState();
+    assert.equal(after.beats.has(early.id), false);
+    assert.equal(after.beats.get(bKept.id)!.revision, bRev);
+    assert.equal(after.unbeats.get(uConv.unbeatId)!.revision, uBefore.revision);
+    assert.equal(after.unbeats.get(uConv.unbeatId)!.replaces?.creationTxId, uBefore.replaces?.creationTxId);
+    assert.equal(after.segments.get(split.rightSegmentId)!.revision, segRev);
+    assert.equal(after.spans.get(spKeep.id)!.revision, spRev);
+  });
+
+  it("protects Keep intervals against overlapping Unbeat exclusion windows and handles boundary/binding seams", () => {
+    const s = createKernelSession();
+    s.bindAudio({ audioHash: "keep_ub", sampleRateHz: 48_000, sampleCount: sampleIndex(48_000), durationUs: us(1_000_000) });
+
+    const split = s.placeBoundary({ atUs: us(500_000) });
+    s.keep({ kind: "segment", segmentId: split.leftSegmentId });
+    const sp = s.keep({ kind: "span", startUs: us(600_000), endUs: us(700_000) });
+
+    const { stamp } = s.withReadTracking((r) => [r.segment(split.leftSegmentId), r.span(sp.id)]);
+    const offers = s.publishOffers([
+      {
+        batchId: "ku", alternativeGroup: "k1", readStamp: stamp,
+        delta: { ops: [{ kind: "upsert_unbeat", id: entityId("unbeat", "u_overlap"), atUs: us(515_000), origin: "model" }] },
+      },
+      {
+        batchId: "ku", alternativeGroup: "k2", readStamp: stamp,
+        delta: { ops: [{ kind: "upsert_span", id: sp.id, startUs: us(600_000), endUs: us(650_000), policy: "keep" }] },
+      },
+      {
+        batchId: "ku", alternativeGroup: "k3", readStamp: stamp,
+        delta: { ops: [{ kind: "upsert_unbeat", id: entityId("unbeat", "u_safe"), atUs: us(540_000), origin: "model" }] },
+      },
+    ]);
+    assert.equal(s.validateOffer(offers[0]!.id).code, "PROTECTED_KEEP");
+    assert.equal(s.validateOffer(offers[1]!.id).code, "PROTECTED_KEEP");
+    assert.equal(s.validateOffer(offers[2]!.id).valid, true);
+    s.acceptOffer(offers[2]!.id);
+    assert.equal(s.getState().unbeats.has(entityId("unbeat", "u_safe")), true);
+
+    // Free kept segment and verify offer remove_boundary advances nextEntityCounter cleanly
+    s.free({ kind: "segment", segmentId: split.leftSegmentId });
+    const { stamp: bndStamp } = s.withReadTracking((r) => r.boundary(split.id));
+    const [rmOffer] = s.publishOffers([{
+      batchId: "rm", alternativeGroup: "rm1", readStamp: bndStamp,
+      challenges: [{ kind: "clear_verdict", entityId: split.id }],
+      delta: { ops: [{ kind: "remove_boundary", id: split.id, mergedSegmentId: entityId("segment", "e40") }] },
+    }]);
+    s.acceptOffer(rmOffer!.id, [{ kind: "clear_verdict", entityId: split.id }]);
+    const nextBeat = s.placeBeat({ atUs: us(900_000) });
+    assert.equal(nextBeat.id, "e41");
+
+    // Stale binding emits a single deduplicated TroubleSpan for a confirmed snapped beat
+    const snd = s.placeSound({ startUs: us(890_000), endUs: us(950_000) });
+    s.snapBeat({ beatId: nextBeat.id, soundId: snd.id });
+    s.confirm({ kind: "beat", id: nextBeat.id });
+    s.move({ kind: "sound", id: snd.id, startUs: us(910_000), endUs: us(960_000) });
+    assert.equal(s.views.inboxView().troubleSpans.filter((t) => t.reason === "stale_binding").length, 1);
   });
 });

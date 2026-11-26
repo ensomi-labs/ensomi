@@ -1,6 +1,6 @@
 import type { TrackedReader } from "../signals/store.ts";
 import type {
-  ConstraintIR, LayerName, RangeUs, ReadStamp, Revision,
+  ConstraintIR, LayerName, RangeReadEntry, RangeUs, ReadStamp, Revision,
   SignalLane, SnapRole, Sound, SoundAnchor, StateDelta, Us,
 } from "../types/index.ts";
 
@@ -59,6 +59,7 @@ interface SharedInFlightTask<N extends DagNodeId = DagNodeId> {
   readonly audioEpoch: number;
   readonly controller: AbortController;
   readonly subscribers: Set<number>;
+  readonly stamp: ReadStamp;
   readonly promise: Promise<SpecialistNodeOutputs[N]>;
 }
 
@@ -79,6 +80,18 @@ const LANE_TARGETS: Record<SignalLane, readonly DagNodeId[]> = {
 
 const abortError = (): Error => Object.assign(new Error("DAG task aborted"), { name: "AbortError" });
 
+function mergeReadStamp(
+  layers: Partial<Record<LayerName, Revision>>, entities: Record<string, Revision>,
+  ranges: RangeReadEntry[], seenRanges: Set<string>, src: ReadStamp,
+): void {
+  for (const [k, v] of Object.entries(src.layers)) if (v !== undefined) layers[k as LayerName] = v;
+  for (const [k, v] of Object.entries(src.entities)) entities[k] = v;
+  for (const r of src.ranges ?? []) {
+    const rk = `${r.kind}:${r.range.startUs}-${r.range.endUs}:${r.signature}`;
+    if (!seenRanges.has(rk)) { seenRanges.add(rk); ranges.push(r); }
+  }
+}
+
 export class DagScheduler {
   private audioEpoch: number;
   private audioHash: string;
@@ -87,7 +100,7 @@ export class DagScheduler {
   private readonly laneGeneration = new Map<string, number>();
   private readonly activeRuns = new Map<string, ActiveLaneRun>();
   private readonly inFlightTasks = new Map<string, SharedInFlightTask>();
-  private readonly cache = new Map<string, { epoch: number; value: unknown }>();
+  private readonly cache = new Map<string, { epoch: number; value: unknown; stamp: ReadStamp }>();
   private readonly handlers: SpecialistRegistry;
   private readonly onPublish?: (lane: SignalLane, epoch: number, generation: number, outputs: Partial<SpecialistNodeOutputs>, stamp: ReadStamp) => void;
 
@@ -105,19 +118,9 @@ export class DagScheduler {
 
   get currentEpoch(): number { return this.audioEpoch; }
   get droppedStaleCompletions(): number { return this.fencedDropCount; }
-
-  hasCachedNode(nodeId: DagNodeId, inputKey = "default"): boolean {
-    const entry = this.cache.get(this.makeCacheKey(nodeId, inputKey));
-    return entry !== undefined && entry.epoch === this.audioEpoch;
-  }
-
-  isNodeInFlight(nodeId: DagNodeId, inputKey = "default"): boolean {
-    return this.inFlightTasks.has(this.makeCacheKey(nodeId, inputKey));
-  }
-
-  getGeneration(lane: SignalLane, scopeKey = "global"): number {
-    return this.laneGeneration.get(`${lane}:${scopeKey}`) ?? 0;
-  }
+  hasCachedNode(nodeId: DagNodeId, inputKey = "default"): boolean { return this.cache.get(this.makeCacheKey(nodeId, inputKey))?.epoch === this.audioEpoch; }
+  isNodeInFlight(nodeId: DagNodeId, inputKey = "default"): boolean { return this.inFlightTasks.has(this.makeCacheKey(nodeId, inputKey)); }
+  getGeneration(lane: SignalLane, scopeKey = "global"): number { return this.laneGeneration.get(`${lane}:${scopeKey}`) ?? 0; }
 
   setAudioEpoch(nextEpoch: number, nextAudioHash: string): void {
     this.audioEpoch = nextEpoch;
@@ -169,6 +172,8 @@ export class DagScheduler {
 
     const mergedLayers: Partial<Record<LayerName, Revision>> = {};
     const mergedEntities: Record<string, Revision> = {};
+    const mergedRanges: RangeReadEntry[] = [];
+    const seenRanges = new Set<string>();
     const outputs: Partial<Record<DagNodeId, unknown>> = {};
     const nodePromises = new Map<DagNodeId, Promise<unknown>>();
     const allowed = new Set<DagNodeId>(LANE_TARGETS[params.lane]);
@@ -178,11 +183,9 @@ export class DagScheduler {
       if (existing !== undefined) return existing;
       const p = (async () => {
         const activeDeps = NODE_DEPS[nodeId].filter((d) => allowed.has(d) || d === "evidence");
-        if (activeDeps.length > 0) {
-          await Promise.all(activeDeps.map((d) => resolveDagNode(d)));
-        }
+        if (activeDeps.length > 0) await Promise.all(activeDeps.map((d) => resolveDagNode(d)));
         if (run.controller.signal.aborted || runEpoch !== this.audioEpoch) throw abortError();
-        const val = await this.acquireNode(nodeId, run, params, outputs as Partial<SpecialistNodeOutputs>, mergedLayers, mergedEntities);
+        const val = await this.acquireNode(nodeId, run, params, outputs as Partial<SpecialistNodeOutputs>, mergedLayers, mergedEntities, mergedRanges, seenRanges);
         outputs[nodeId] = val;
         return val;
       })();
@@ -192,7 +195,7 @@ export class DagScheduler {
 
     try {
       await Promise.all(LANE_TARGETS[params.lane].map((n) => resolveDagNode(n)));
-      const stamp: ReadStamp = { audioEpoch: runEpoch, layers: mergedLayers, entities: mergedEntities };
+      const stamp: ReadStamp = { audioEpoch: runEpoch, layers: mergedLayers, entities: mergedEntities, ...(mergedRanges.length > 0 ? { ranges: mergedRanges } : {}) };
       if (!this.tryFenceCompletion(params.lane, scopeKey, runEpoch, generation)) {
         return { lane: params.lane, scopeKey, audioEpoch: runEpoch, generation, cancelled: false, fencedOff: true, outputs: {}, readStamp: stamp };
       }
@@ -226,48 +229,60 @@ export class DagScheduler {
     upstream: Partial<SpecialistNodeOutputs>,
     mergedLayers: Partial<Record<LayerName, Revision>>,
     mergedEntities: Record<string, Revision>,
+    mergedRanges: RangeReadEntry[],
+    seenRanges: Set<string>,
   ): Promise<SpecialistNodeOutputs[N]> {
     const inputKey = nodeId === "evidence" ? "default" : (params.scopeKey ?? `${params.scope.startUs}-${params.scope.endUs}`);
     const cacheKey = this.makeCacheKey(nodeId, inputKey);
     const cached = this.cache.get(cacheKey);
-    if (cached !== undefined && cached.epoch === run.audioEpoch) return cached.value as SpecialistNodeOutputs[N];
+    if (cached !== undefined && cached.epoch === run.audioEpoch) {
+      mergeReadStamp(mergedLayers, mergedEntities, mergedRanges, seenRanges, cached.stamp);
+      return cached.value as SpecialistNodeOutputs[N];
+    }
 
     let shared = this.inFlightTasks.get(cacheKey) as SharedInFlightTask<N> | undefined;
     if (shared === undefined) {
       const taskController = new AbortController();
+      const taskEpoch = run.audioEpoch;
       const subscribers = new Set<number>([run.id]);
+      const tracked = params.withReadTracking((reader) => {
+        const handler = this.handlers[nodeId] as SpecialistHandler<N> | undefined;
+        const ctx: NodeExecutionContext<N> = {
+          nodeId, lane: run.lane, scope: params.scope, audioHash: this.audioHash,
+          audioEpoch: taskEpoch, signal: taskController.signal, reader, constraints: params.getConstraints(), upstream,
+        };
+        return handler !== undefined ? handler(ctx) : this.defaultOutput(ctx);
+      });
+      let taskRef!: SharedInFlightTask<N>;
       const promise = (async (): Promise<SpecialistNodeOutputs[N]> => {
-        const tracked = params.withReadTracking((reader) => {
-          const handler = this.handlers[nodeId] as SpecialistHandler<N> | undefined;
-          const ctx: NodeExecutionContext<N> = {
-            nodeId, lane: run.lane, scope: params.scope, audioHash: this.audioHash,
-            audioEpoch: run.audioEpoch, signal: taskController.signal, reader, constraints: params.getConstraints(), upstream,
-          };
-          return handler !== undefined ? handler(ctx) : this.defaultOutput(ctx);
-        });
-        for (const [k, v] of Object.entries(tracked.stamp.layers)) if (v !== undefined) mergedLayers[k as LayerName] = v;
-        for (const [k, v] of Object.entries(tracked.stamp.entities)) mergedEntities[k] = v;
-        const resolved = await tracked.result;
-        if (taskController.signal.aborted || run.audioEpoch !== this.audioEpoch) throw abortError();
-        this.cache.set(cacheKey, { epoch: run.audioEpoch, value: resolved });
-        this.inFlightTasks.delete(cacheKey);
-        return resolved;
+        try {
+          const resolved = await tracked.result;
+          if (taskController.signal.aborted || taskEpoch !== this.audioEpoch) throw abortError();
+          this.cache.set(cacheKey, { epoch: taskEpoch, value: resolved, stamp: tracked.stamp });
+          return resolved;
+        } finally {
+          if (this.inFlightTasks.get(cacheKey) === taskRef) this.inFlightTasks.delete(cacheKey);
+        }
       })();
-      shared = { nodeId, cacheKey, audioEpoch: run.audioEpoch, controller: taskController, subscribers, promise };
+      void promise.catch(() => {});
+      taskRef = { nodeId, cacheKey, audioEpoch: taskEpoch, controller: taskController, subscribers, stamp: tracked.stamp, promise };
+      shared = taskRef;
       this.inFlightTasks.set(cacheKey, shared);
     } else {
       shared.subscribers.add(run.id);
     }
 
-    return await new Promise<SpecialistNodeOutputs[N]>((resolve, reject) => {
+    const val = await new Promise<SpecialistNodeOutputs[N]>((resolve, reject) => {
       if (run.controller.signal.aborted) { this.unsubscribeRun(run.id); reject(abortError()); return; }
       const onAbort = (): void => { this.unsubscribeRun(run.id); reject(abortError()); };
       run.controller.signal.addEventListener("abort", onAbort, { once: true });
       shared.promise.then(
-        (val) => (run.controller.signal.removeEventListener("abort", onAbort), resolve(val)),
-        (err) => (run.controller.signal.removeEventListener("abort", onAbort), reject(err)),
+        (v) => (run.controller.signal.removeEventListener("abort", onAbort), resolve(v)),
+        (e) => (run.controller.signal.removeEventListener("abort", onAbort), reject(e)),
       );
     });
+    mergeReadStamp(mergedLayers, mergedEntities, mergedRanges, seenRanges, shared.stamp);
+    return val;
   }
 
   private defaultOutput<N extends DagNodeId>(ctx: NodeExecutionContext<N>): SpecialistNodeOutputs[N] {

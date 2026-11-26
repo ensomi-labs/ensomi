@@ -193,7 +193,7 @@ export function createKernelSession(options?: { specialists?: SpecialistRegistry
       const [sc, ec] = [clamp(target.startUs), clamp(target.endUs)];
       if (sc === s.startUs && ec === s.endUs) return { txId: st.nextTxId, changed: false };
       const ds = sc - s.startUs;
-      const anchors = s.anchors.map((a) => ({ ...a, atUs: clamp(us(Math.max(0, a.atUs + ds))) }));
+      const anchors = s.anchors.map((a) => ({ ...a, atUs: us(Math.min(ec, Math.max(sc, a.atUs + ds))) }));
       return { txId: commitUser("moveSound", [{ kind: "upsert_sound", id: s.id, startUs: sc, endUs: ec, endKind: s.endKind, origin: "user", anchors }], [s.id]), changed: true, trigger: emitTrigger("micro_assist", rangeUs(sc, ec), "move_sound") };
     },
 
@@ -236,15 +236,15 @@ export function createKernelSession(options?: { specialists?: SpecialistRegistry
       return { unbeatId, txId: tid, trigger: emitTrigger("heavy_recompute", rangeUs(b.atUs, b.atUs), "beat_to_unbeat") };
     },
 
-    keep(target: { readonly kind: "segment"; readonly segmentId: SegmentId; readonly approvalId?: ApprovalId } | { readonly kind: "span"; readonly id?: SpanId; readonly startUs: Us; readonly endUs: Us; readonly approvalId?: ApprovalId }) {
+    keep<T extends { readonly kind: "segment"; readonly segmentId: SegmentId; readonly approvalId?: ApprovalId } | { readonly kind: "span"; readonly id?: SpanId; readonly startUs: Us; readonly endUs: Us; readonly approvalId?: ApprovalId }>(target: T): { txId: TxId; id: T extends { readonly kind: "segment" } ? SegmentId : SpanId } {
       const st = store.state;
       const approval = { id: target.approvalId ?? entityId("approval", `app_${st.nextTxId}`), txId: st.nextTxId, createdAtRev: st.nextRevision };
       if (target.kind === "segment") {
-        return { txId: commitUser("keepSegment", [{ kind: "update_segment", id: target.segmentId, approval }], [target.segmentId]), id: target.segmentId };
+        return { txId: commitUser("keepSegment", [{ kind: "update_segment", id: target.segmentId, approval }], [target.segmentId]), id: target.segmentId } as { txId: TxId; id: T extends { readonly kind: "segment" } ? SegmentId : SpanId };
       }
       const { id: spanId, nextCounter } = allocId("span", target.id);
       const exists = st.spans.has(spanId);
-      return { txId: commitUser("keepSpan", [{ kind: "upsert_span", id: spanId, startUs: target.startUs, endUs: target.endUs, policy: "keep", approval }], exists ? [spanId] : [], exists ? [] : [spanId], nextCounter), id: spanId };
+      return { txId: commitUser("keepSpan", [{ kind: "upsert_span", id: spanId, startUs: target.startUs, endUs: target.endUs, policy: "keep", approval }], exists ? [spanId] : [], exists ? [] : [spanId], nextCounter), id: spanId } as { txId: TxId; id: T extends { readonly kind: "segment" } ? SegmentId : SpanId };
     },
 
     free(target: { readonly kind: "segment"; readonly segmentId: SegmentId; readonly setFreeRegime?: boolean } | { readonly kind: "span"; readonly spanId: SpanId }) {
@@ -281,6 +281,8 @@ export function createKernelSession(options?: { specialists?: SpecialistRegistry
           if (op.kind === "place_boundary") {
             counter = bumpCounter(counter, op.leftSegmentId);
             counter = bumpCounter(counter, op.rightSegmentId);
+          } else if (op.kind === "remove_boundary") {
+            counter = bumpCounter(counter, op.mergedSegmentId);
           }
         }
         if (isOfferSuppressed(inp.delta.ops, st)) continue;
@@ -321,17 +323,20 @@ export function createKernelSession(options?: { specialists?: SpecialistRegistry
         const code = val.code === "STALE_OFFER" || val.code === "SUPPRESSED_OFFER" || val.code === "PROTECTED_VERIFIED" || val.code === "PROTECTED_KEEP" ? val.code : "INVALID_OPERATION";
         throw new KernelError(code, val.message ?? "Offer rejected");
       }
-      const created: string[] = [];
+      const createdSet = new Set<string>();
       for (const op of offer.delta.ops) {
-        if ((op.kind === "upsert_beat" || op.kind === "upsert_unbeat" || op.kind === "upsert_sound") && !activeEntityExists(st, op.id)) created.push(op.id);
-        if (op.kind === "place_boundary") created.push(op.id, op.leftSegmentId, op.rightSegmentId);
+        if ((op.kind === "upsert_beat" || op.kind === "upsert_unbeat" || op.kind === "upsert_sound" || op.kind === "upsert_sound_class" || op.kind === "upsert_span") && !activeEntityExists(st, op.id)) createdSet.add(op.id);
+        else if (op.kind === "place_boundary") { createdSet.add(op.id); createdSet.add(op.leftSegmentId); createdSet.add(op.rightSegmentId); }
+        else if (op.kind === "remove_boundary") createdSet.add(op.mergedSegmentId);
       }
+      const created = Array.from(createdSet);
       let counter = st.nextEntityCounter;
       for (const cid of created) counter = bumpCounter(counter, cid);
+      const prereqs = Object.entries(offer.readStamp.entities).filter(([, r]) => r > 0).map(([k]) => k);
       const { state: committed, txId: tid } = commitTransaction(
         st, `acceptOffer:${offerId}`, offer.delta,
         { kind: "offer", offerId, challenges: offer.challenges, authorizations },
-        Object.keys(offer.readStamp.entities), created, counter,
+        prereqs, created, counter,
       );
       const nextOffers = new Map(committed.offers);
       for (const [oid, cand] of nextOffers) {

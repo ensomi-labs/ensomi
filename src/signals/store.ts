@@ -1,10 +1,10 @@
 import { computed, effect, effectScope, endBatch, signal, startBatch } from "alien-signals";
 import {
   type AudioBinding, type Beat, type BeatId, type Boundary, type BoundaryId, type DeltaOp,
-  type KernelState, type LayerName, type LayerRevisions, type Offer, type OfferId, type RangeUs,
-  type ReadStamp, type RejectedSuppression, type Revision, type Segment, type SegmentId,
-  type Sound, type SoundClass, type SoundClassId, type SoundId, type Span, type SpanId,
-  type TraceTransaction, type TxId, type Unbeat, type UnbeatId, revision,
+  type KernelState, type LayerName, type LayerRevisions, type Offer, type OfferId,
+  type RangeReadEntry, type RangeUs, type ReadStamp, type RejectedSuppression, type Revision,
+  type Segment, type SegmentId, type Sound, type SoundClass, type SoundClassId, type SoundId,
+  type Span, type SpanId, type TraceTransaction, type TxId, type Unbeat, type UnbeatId, revision,
 } from "../types/index.ts";
 
 const LAYER_ORDER: readonly LayerName[] = ["audio", "evidence", "sounds", "segmentation", "pulse", "views"];
@@ -21,17 +21,20 @@ export function advanceLayerRevisions(current: LayerRevisions, earliestDirty: La
   };
 }
 
-export function getEntityRevision(state: KernelState, id: string): Revision {
-  return (
-    state.beats.get(id as BeatId)?.revision ??
-    state.unbeats.get(id as UnbeatId)?.revision ??
-    state.sounds.get(id as SoundId)?.revision ??
-    state.soundClasses.get(id as SoundClassId)?.revision ??
-    state.boundaries.get(id as BoundaryId)?.revision ??
-    state.segments.get(id as SegmentId)?.revision ??
-    state.spans.get(id as SpanId)?.revision ??
-    revision(0)
-  );
+export const getEntityRevision = (state: KernelState, id: string): Revision =>
+  state.beats.get(id as BeatId)?.revision ?? state.unbeats.get(id as UnbeatId)?.revision ??
+  state.sounds.get(id as SoundId)?.revision ?? state.soundClasses.get(id as SoundClassId)?.revision ??
+  state.boundaries.get(id as BoundaryId)?.revision ?? state.segments.get(id as SegmentId)?.revision ??
+  state.spans.get(id as SpanId)?.revision ?? revision(0);
+
+export function computeRangeSignature(state: KernelState, kind: RangeReadEntry["kind"], r: RangeUs): string {
+  if (kind === "beats") {
+    return Array.from(state.beats.values()).filter((b) => b.atUs >= r.startUs && b.atUs <= r.endUs).map((b) => `${b.id}:${b.revision}`).sort().join(",");
+  }
+  if (kind === "sounds") {
+    return Array.from(state.sounds.values()).filter((s) => s.startUs <= r.endUs && s.endUs >= r.startUs).map((s) => `${s.id}:${s.revision}`).sort().join(",");
+  }
+  return Array.from(state.segments.values()).filter((s) => s.startUs < r.endUs && s.endUs > r.startUs).map((s) => `${s.id}:${s.revision}`).sort().join(",");
 }
 
 export function isStampStale(stamp: ReadStamp, state: KernelState): boolean {
@@ -42,6 +45,9 @@ export function isStampStale(stamp: ReadStamp, state: KernelState): boolean {
   }
   for (const [id, expectedRev] of Object.entries(stamp.entities)) {
     if (getEntityRevision(state, id) !== expectedRev) return true;
+  }
+  for (const entry of stamp.ranges ?? []) {
+    if (computeRangeSignature(state, entry.kind, entry.range) !== entry.signature) return true;
   }
   return false;
 }
@@ -185,12 +191,20 @@ export class ReactiveKernelStore {
   withReadTracking<T>(fn: (reader: TrackedReader) => T): { result: T; stamp: ReadStamp } {
     const layers: Partial<Record<LayerName, Revision>> = {};
     const entities: Record<string, Revision> = {};
+    const ranges: RangeReadEntry[] = [];
     const snap = this.currentState;
+    const stamp: { audioEpoch: number; layers: Partial<Record<LayerName, Revision>>; entities: Record<string, Revision>; ranges?: readonly RangeReadEntry[] } = {
+      audioEpoch: snap.audioEpoch, layers, entities,
+    };
     const rec = (id: string): void => {
-      entities[id] = this.entityRevisionSignal(id)();
+      entities[id] = this.currentState === snap ? this.entityRevisionSignal(id)() : getEntityRevision(snap, id);
+    };
+    const recRange = (kind: RangeReadEntry["kind"], r: RangeUs): void => {
+      ranges.push({ kind, range: { startUs: r.startUs, endUs: r.endUs }, signature: computeRangeSignature(snap, kind, r) });
+      stamp.ranges = ranges;
     };
     const reader: TrackedReader = {
-      audio: () => ((layers.audio = this.audioRevSig()), this.audioSig()),
+      audio: () => ((layers.audio = this.currentState === snap ? this.audioRevSig() : snap.layerRevisions.audio), snap.audio),
       layer: (name) => ((layers[name] = snap.layerRevisions[name]), snap.layerRevisions[name]),
       beat: (id) => (rec(id), snap.beats.get(id)),
       unbeat: (id) => (rec(id), snap.unbeats.get(id)),
@@ -198,32 +212,13 @@ export class ReactiveKernelStore {
       boundary: (id) => (rec(id), snap.boundaries.get(id)),
       segment: (id) => (rec(id), snap.segments.get(id)),
       span: (id) => (rec(id), snap.spans.get(id)),
-      beatsInRange: (r) =>
-        Array.from(snap.beats.values())
-          .filter((b) => b.atUs >= r.startUs && b.atUs <= r.endUs)
-          .map((b) => (rec(b.id), b))
-          .sort((a, b) => a.atUs - b.atUs),
-      soundsInRange: (r) =>
-        Array.from(snap.sounds.values())
-          .filter((s) => s.startUs <= r.endUs && s.endUs >= r.startUs)
-          .map((s) => (rec(s.id), s))
-          .sort((a, b) => a.startUs - b.startUs),
-      segmentsInRange: (r) =>
-        Array.from(snap.segments.values())
-          .filter((s) => s.startUs < r.endUs && s.endUs > r.startUs)
-          .map((s) => (rec(s.id), s))
-          .sort((a, b) => a.startUs - b.startUs),
+      beatsInRange: (r) => (recRange("beats", r), Array.from(snap.beats.values()).filter((b) => b.atUs >= r.startUs && b.atUs <= r.endUs).map((b) => (rec(b.id), b)).sort((a, b) => a.atUs - b.atUs)),
+      soundsInRange: (r) => (recRange("sounds", r), Array.from(snap.sounds.values()).filter((s) => s.startUs <= r.endUs && s.endUs >= r.startUs).map((s) => (rec(s.id), s)).sort((a, b) => a.startUs - b.startUs)),
+      segmentsInRange: (r) => (recRange("segments", r), Array.from(snap.segments.values()).filter((s) => s.startUs < r.endUs && s.endUs > r.startUs).map((s) => (rec(s.id), s)).sort((a, b) => a.startUs - b.startUs)),
     };
-    return { result: fn(reader), stamp: { audioEpoch: snap.audioEpoch, layers, entities } };
+    return { result: fn(reader), stamp };
   }
 
-  createDerived<T>(getter: () => T): () => T {
-    return computed(getter);
-  }
-
-  watch(fn: () => void): () => void {
-    return effectScope(() => {
-      effect(fn);
-    });
-  }
+  createDerived<T>(getter: () => T): () => T { return computed(getter); }
+  watch(fn: () => void): () => void { return effectScope(() => { effect(fn); }); }
 }

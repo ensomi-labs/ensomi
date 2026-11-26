@@ -1,10 +1,10 @@
 export * from "./types/index.ts";
 export {
-  ReactiveKernelStore, advanceLayerRevisions, getEntityRevision,
+  ReactiveKernelStore, advanceLayerRevisions, computeRangeSignature, getEntityRevision,
   isOfferStale, isOfferSuppressed, isStampStale, sameDeltaOps, type TrackedReader,
 } from "./signals/store.ts";
 export { createKernelViews, type KernelReactiveViews, type ViewComputeStats } from "./signals/views.ts";
-export { hasHumanProtection, verifyTransitionLaws } from "./kernel/laws.ts";
+export { hasChallengeAuth, hasHumanProtection, sameAnchors, verifyTransitionLaws } from "./kernel/laws.ts";
 export {
   activeEntityExists, applyDelta, commitTransaction, createInitialKernelState,
   previewOfferInState, retractTransactionInState, validateOfferInState,
