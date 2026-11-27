@@ -38,7 +38,7 @@
     "typecheck": "tsc --noEmit",
     "build": "tsdown",
     "test": "node --test test/*.test.ts",
-    "test:dist": "node --input-type=module -e \"import * as pkg from './dist/index.js'; if (typeof pkg.createKernelSession !== 'function' || typeof pkg.DagScheduler !== 'function') throw new Error('Invalid dist exports');\"",
+    "test:dist": "node --input-type=module -e \"import * as pkg from './dist/index.js'; if (typeof pkg.createKernelSession !== 'function' || typeof pkg.DagScheduler !== 'function' || typeof pkg.foldKernelJournal !== 'function') throw new Error('Invalid dist exports');\"",
     "check": "npm run quint:typecheck && npm run quint:test && npm run quint:verify && npm run typecheck && npm run build && npm run test && npm run test:dist"
   },
   "dependencies": {

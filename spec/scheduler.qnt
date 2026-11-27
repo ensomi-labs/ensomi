@@ -12,20 +12,26 @@ module scheduler {
     | MicroAssist
     | HeavyRecompute
 
+  type StateStamp = {
+    soundsRev: int,
+    segmentationRev: int,
+    pulseRev: int,
+  }
+
   type PublishedRun = {
     lane: Lane,
-    epoch: int,
     gen: int,
   }
 
   type SchedState = {
-    audioEpoch: int,
+    disposed: bool,
     laneGen: Lane -> int,
     activeLanes: Set[Lane],
-    laneEpoch: Lane -> int,
     inFlightNodes: Set[DagNode],
+    inFlightStamp: DagNode -> StateStamp,
     nodeSubscribers: DagNode -> Set[Lane],
-    cachedEpoch: DagNode -> int,
+    hasCache: DagNode -> bool,
+    cachedStamp: DagNode -> StateStamp,
     publishedRuns: Set[PublishedRun],
     fencedDropCount: int,
   }
@@ -60,24 +66,45 @@ module scheduler {
     }
   }
 
-  pure def isNodeCached(s: SchedState, n: DagNode): bool = {
-    s.cachedEpoch.get(n) == s.audioEpoch
+  pure def isStateDependentNode(n: DagNode): bool = {
+    n == SegmentationNode or n == Progression or n == Propagation
   }
 
-  pure def areDepsCached(s: SchedState, n: DagNode): bool = {
-    nodeDeps(n).forall(d => isNodeCached(s, d))
+  pure def isNodeValidInCache(
+    disposed: bool,
+    hasCache: DagNode -> bool,
+    cachedStamp: DagNode -> StateStamp,
+    curStamp: StateStamp,
+    n: DagNode
+  ): bool = {
+    not(disposed)
+    and hasCache.get(n)
+    and (not(isStateDependentNode(n)) or cachedStamp.get(n) == curStamp)
+  }
+
+  pure def isNodeCached(s: SchedState, curStamp: StateStamp, n: DagNode): bool = {
+    isNodeValidInCache(s.disposed, s.hasCache, s.cachedStamp, curStamp, n)
+  }
+
+  pure def areDepsCached(s: SchedState, curStamp: StateStamp, n: DagNode): bool = {
+    nodeDeps(n).forall(d => isNodeCached(s, curStamp, d))
   }
 
   pure def refreshInFlight(
-    epoch: int,
+    prev: SchedState,
+    curStamp: StateStamp,
+    disposed: bool,
     active: Set[Lane],
-    cached: DagNode -> int
-  ): { inFlight: Set[DagNode], subs: DagNode -> Set[Lane] } = {
+    hasCache: DagNode -> bool,
+    cachedStamp: DagNode -> StateStamp
+  ): { inFlight: Set[DagNode], subs: DagNode -> Set[Lane], stamps: DagNode -> StateStamp } = {
     val subs = allNodes.mapBy(n =>
-      if (cached.get(n) == epoch) {
+      if (disposed or isNodeValidInCache(disposed, hasCache, cachedStamp, curStamp, n)) {
         Set()
       } else {
-        val depsReady = nodeDeps(n).forall(d => cached.get(d) == epoch)
+        val depsReady = nodeDeps(n).forall(d =>
+          isNodeValidInCache(disposed, hasCache, cachedStamp, curStamp, d)
+        )
         if (depsReady) {
           active.filter(l => laneRequiredNodes(l).contains(n))
         } else {
@@ -86,135 +113,155 @@ module scheduler {
       }
     )
     val inFlight = allNodes.filter(n => subs.get(n).size() > 0)
-    { inFlight: inFlight, subs: subs }
+    val stamps = allNodes.mapBy(n =>
+      if (prev.inFlightNodes.contains(n) and inFlight.contains(n)) {
+        prev.inFlightStamp.get(n)
+      } else {
+        curStamp
+      }
+    )
+    { inFlight: inFlight, subs: subs, stamps: stamps }
   }
 
-  pure def initSchedState(initialEpoch: int): SchedState = {
+  pure def initSchedState(initStamp: StateStamp): SchedState = {
     {
-      audioEpoch: initialEpoch,
+      disposed: false,
       laneGen: allLanes.mapBy(_ => 0),
       activeLanes: Set(),
-      laneEpoch: allLanes.mapBy(_ => initialEpoch),
       inFlightNodes: Set(),
+      inFlightStamp: allNodes.mapBy(_ => initStamp),
       nodeSubscribers: allNodes.mapBy(_ => Set()),
-      cachedEpoch: allNodes.mapBy(_ => 0),
+      hasCache: allNodes.mapBy(_ => false),
+      cachedStamp: allNodes.mapBy(_ => initStamp),
       publishedRuns: Set(),
       fencedDropCount: 0,
     }
   }
 
-  pure def schedAdvanceEpoch(s: SchedState): SchedState = {
-    val nextEpoch = s.audioEpoch + 1
-    {
-      ...s,
-      audioEpoch: nextEpoch,
-      laneGen: allLanes.mapBy(l => s.laneGen.get(l) + 1),
-      activeLanes: Set(),
-      laneEpoch: allLanes.mapBy(_ => nextEpoch),
-      inFlightNodes: Set(),
-      nodeSubscribers: allNodes.mapBy(_ => Set()),
-      publishedRuns: Set(),
-    }
-  }
-
-  pure def settleCompletedLanes(s: SchedState): SchedState = {
-    val finished = s.activeLanes.filter(l =>
-      laneRequiredNodes(l).forall(n => s.cachedEpoch.get(n) == s.audioEpoch)
-    )
-    val newPublished = finished.fold(s.publishedRuns, (acc, l) =>
-      acc.union(Set({ lane: l, epoch: s.audioEpoch, gen: s.laneGen.get(l) }))
-    )
-    val remaining = s.activeLanes.exclude(finished)
-    val nextFlight = refreshInFlight(s.audioEpoch, remaining, s.cachedEpoch)
-    {
-      ...s,
-      activeLanes: remaining,
-      inFlightNodes: nextFlight.inFlight,
-      nodeSubscribers: nextFlight.subs,
-      publishedRuns: newPublished,
-    }
-  }
-
-  pure def schedEnqueueLane(s: SchedState, lane: Lane): SchedState = {
-    val nextGen = s.laneGen.get(lane) + 1
-    val nextActive = s.activeLanes.union(Set(lane))
-    val nextFlight = refreshInFlight(s.audioEpoch, nextActive, s.cachedEpoch)
-    val updated = {
-      ...s,
-      laneGen: s.laneGen.put(lane, nextGen),
-      activeLanes: nextActive,
-      laneEpoch: s.laneEpoch.put(lane, s.audioEpoch),
-      inFlightNodes: nextFlight.inFlight,
-      nodeSubscribers: nextFlight.subs,
-    }
-    settleCompletedLanes(updated)
-  }
-
-  pure def schedCancelLane(s: SchedState, lane: Lane): SchedState = {
-    val nextGen = s.laneGen.get(lane) + 1
-    val nextActive = s.activeLanes.exclude(Set(lane))
-    val nextFlight = refreshInFlight(s.audioEpoch, nextActive, s.cachedEpoch)
-    {
-      ...s,
-      laneGen: s.laneGen.put(lane, nextGen),
-      activeLanes: nextActive,
-      inFlightNodes: nextFlight.inFlight,
-      nodeSubscribers: nextFlight.subs,
-    }
-  }
-
-  pure def schedCompleteNode(s: SchedState, node: DagNode): SchedState = {
-    if (not(s.inFlightNodes.contains(node)) or not(areDepsCached(s, node))) {
+  pure def settleCompletedLanes(s: SchedState, curStamp: StateStamp): SchedState = {
+    if (s.disposed) {
       s
     } else {
-      val nextCached = s.cachedEpoch.put(node, s.audioEpoch)
-      val nextFlight = refreshInFlight(s.audioEpoch, s.activeLanes, nextCached)
+      val finished = s.activeLanes.filter(l =>
+        laneRequiredNodes(l).forall(n => isNodeCached(s, curStamp, n))
+      )
+      val newPublished = finished.fold(s.publishedRuns, (acc, l) =>
+        acc.union(Set({ lane: l, gen: s.laneGen.get(l) }))
+      )
+      val remaining = s.activeLanes.exclude(finished)
+      val nextFlight = refreshInFlight(s, curStamp, s.disposed, remaining, s.hasCache, s.cachedStamp)
+      {
+        ...s,
+        activeLanes: remaining,
+        inFlightNodes: nextFlight.inFlight,
+        inFlightStamp: nextFlight.stamps,
+        nodeSubscribers: nextFlight.subs,
+        publishedRuns: newPublished,
+      }
+    }
+  }
+
+  pure def schedEnqueueLane(s: SchedState, curStamp: StateStamp, lane: Lane): SchedState = {
+    if (s.disposed) {
+      s
+    } else {
+      val nextGen = s.laneGen.get(lane) + 1
+      val nextActive = s.activeLanes.union(Set(lane))
+      val nextFlight = refreshInFlight(s, curStamp, s.disposed, nextActive, s.hasCache, s.cachedStamp)
       val updated = {
         ...s,
-        cachedEpoch: nextCached,
+        laneGen: s.laneGen.put(lane, nextGen),
+        activeLanes: nextActive,
         inFlightNodes: nextFlight.inFlight,
+        inFlightStamp: nextFlight.stamps,
         nodeSubscribers: nextFlight.subs,
       }
-      settleCompletedLanes(updated)
+      settleCompletedLanes(updated, curStamp)
+    }
+  }
+
+  pure def schedCancelLane(s: SchedState, curStamp: StateStamp, lane: Lane): SchedState = {
+    val nextGen = s.laneGen.get(lane) + 1
+    val nextActive = s.activeLanes.exclude(Set(lane))
+    val nextFlight = refreshInFlight(s, curStamp, s.disposed, nextActive, s.hasCache, s.cachedStamp)
+    {
+      ...s,
+      laneGen: s.laneGen.put(lane, nextGen),
+      activeLanes: nextActive,
+      inFlightNodes: nextFlight.inFlight,
+      inFlightStamp: nextFlight.stamps,
+      nodeSubscribers: nextFlight.subs,
+    }
+  }
+
+  pure def schedCompleteNode(s: SchedState, curStamp: StateStamp, node: DagNode): SchedState = {
+    if (s.disposed or not(s.inFlightNodes.contains(node)) or not(areDepsCached(s, curStamp, node))) {
+      s
+    } else {
+      val nextHasCache = s.hasCache.put(node, true)
+      val nextCachedStamp = s.cachedStamp.put(node, s.inFlightStamp.get(node))
+      val nextFlight = refreshInFlight(s, curStamp, s.disposed, s.activeLanes, nextHasCache, nextCachedStamp)
+      val updated = {
+        ...s,
+        hasCache: nextHasCache,
+        cachedStamp: nextCachedStamp,
+        inFlightNodes: nextFlight.inFlight,
+        inFlightStamp: nextFlight.stamps,
+        nodeSubscribers: nextFlight.subs,
+      }
+      settleCompletedLanes(updated, curStamp)
     }
   }
 
   pure def schedDeliverStaleCompletion(
     s: SchedState,
+    curStamp: StateStamp,
     lane: Lane,
-    epoch: int,
     gen: int
   ): SchedState = {
     if (
-      epoch == s.audioEpoch
+      not(s.disposed)
       and gen == s.laneGen.get(lane)
       and s.activeLanes.contains(lane)
-      and laneRequiredNodes(lane).forall(n => isNodeCached(s, n))
+      and laneRequiredNodes(lane).forall(n => isNodeCached(s, curStamp, n))
     ) {
-      settleCompletedLanes(s)
+      settleCompletedLanes(s, curStamp)
     } else {
       { ...s, fencedDropCount: s.fencedDropCount + 1 }
     }
   }
 
-  // Invariant 1: No downstream node is cached or in-flight without valid cached Evidence (and all upstream deps) at current audioEpoch.
-  pure def invDagDependencies(s: SchedState): bool = {
+  pure def schedDispose(s: SchedState): SchedState = {
+    {
+      ...s,
+      disposed: true,
+      laneGen: allLanes.mapBy(l => s.laneGen.get(l) + 1),
+      activeLanes: Set(),
+      inFlightNodes: Set(),
+      nodeSubscribers: allNodes.mapBy(_ => Set()),
+      hasCache: allNodes.mapBy(_ => false),
+    }
+  }
+
+  // Invariant 1: No downstream node is validly cached or in-flight without valid cached upstream dependencies (and cached Evidence).
+  pure def invDagDependencies(s: SchedState, curStamp: StateStamp): bool = {
     allNodes.forall(n =>
-      (isNodeCached(s, n) implies areDepsCached(s, n))
-      and (s.inFlightNodes.contains(n) implies areDepsCached(s, n))
+      (isNodeCached(s, curStamp, n) implies areDepsCached(s, curStamp, n))
+      and (s.inFlightNodes.contains(n) implies areDepsCached(s, s.inFlightStamp.get(n), n))
       and (
-        (n != Evidence and (isNodeCached(s, n) or s.inFlightNodes.contains(n)))
-        implies isNodeCached(s, Evidence)
+        (n != Evidence and (isNodeCached(s, curStamp, n) or s.inFlightNodes.contains(n)))
+        implies isNodeCached(s, curStamp, Evidence)
       )
     )
   }
 
-  // Invariant 2: Shared Evidence survives HeavyRecompute preemption when MicroAssist/SongOpen still depends on it; epoch advance clears all lanes & old caches.
+  // Invariant 2: Shared Evidence survives HeavyRecompute cancellation when MicroAssist still depends on it; dispose clears all active/in-flight/cached state.
   pure def invSharedEvidenceSurvival(
     prev: SchedState,
     curr: SchedState,
+    curStamp: StateStamp,
     cancelledHeavy: bool,
-    advancedEpoch: bool
+    disposedNow: bool
   ): bool = {
     val heavyCancelOk =
       if (cancelledHeavy) {
@@ -226,31 +273,30 @@ module scheduler {
             and not(curr.inFlightNodes.contains(Propagation))
           )
         val evidenceSurvived =
-          (prev.activeLanes.contains(MicroAssist) and not(isNodeCached(prev, Evidence)))
+          (prev.activeLanes.contains(MicroAssist) and not(isNodeCached(prev, curStamp, Evidence)))
           implies curr.inFlightNodes.contains(Evidence)
         val cachedEvidenceKept =
-          isNodeCached(prev, Evidence) implies isNodeCached(curr, Evidence)
+          isNodeCached(prev, curStamp, Evidence) implies isNodeCached(curr, curStamp, Evidence)
         downstreamCancelled and evidenceSurvived and cachedEvidenceKept
       } else {
         true
       }
-    val epochAdvanceOk =
-      if (advancedEpoch) {
-        curr.activeLanes == Set()
+    val disposeOk =
+      if (disposedNow) {
+        curr.disposed
+        and curr.activeLanes == Set()
         and curr.inFlightNodes == Set()
-        and allNodes.forall(n => not(isNodeCached(curr, n)))
-        and curr.publishedRuns == Set()
+        and allNodes.forall(n => not(isNodeCached(curr, curStamp, n)))
       } else {
         true
       }
-    heavyCancelOk and epochAdvanceOk
+    heavyCancelOk and disposeOk
   }
 
-  // Invariant 3: Generation fencing ensures published runs only match current audioEpoch and <= current laneGen (never from stale/cancelled runs).
+  // Invariant 3: Generation fencing ensures published runs only come from positive, non-future generations.
   pure def invGenerationFencing(s: SchedState): bool = {
     s.publishedRuns.forall(r =>
-      r.epoch == s.audioEpoch
-      and r.gen > 0
+      r.gen > 0
       and r.gen <= s.laneGen.get(r.lane)
     )
   }
