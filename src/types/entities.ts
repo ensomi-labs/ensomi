@@ -1,6 +1,6 @@
 import type {
   ApprovalId, BeatId, BoundaryId, OfferId, RangeUs, Revision, SegmentId,
-  SoundClassId, SoundId, SpanId, TxId, UnbeatId, Us,
+  SoundId, SpanId, TxId, UnbeatId, Us,
 } from "./time.ts";
 
 export type OfferScopeKind = "song" | "segment" | "span";
@@ -33,10 +33,9 @@ export interface Unbeat { readonly id: UnbeatId; readonly atUs: Us; readonly pro
 export interface Sound {
   readonly id: SoundId; readonly startUs: Us; readonly endUs: Us; readonly endKind: SoundEndKind;
   readonly provenance: Provenance; readonly anchors: readonly SoundAnchor[]; readonly characteristics?: SoundCharacteristics;
-  readonly voiceGroupId?: string; readonly classId?: SoundClassId; readonly intents?: Partial<Record<SoundFacet, ConstraintIntent>>;
+  readonly voiceGroupId?: string; readonly intents?: Partial<Record<SoundFacet, ConstraintIntent>>;
   readonly revision: Revision;
 }
-export interface SoundClass { readonly id: SoundClassId; readonly label?: string; readonly provenance: Provenance; readonly revision: Revision }
 export interface Boundary { readonly id: BoundaryId; readonly atUs: Us; readonly provenance: Provenance; readonly intent?: ConstraintIntent; readonly revision: Revision }
 export interface Segment { readonly id: SegmentId; readonly startUs: Us; readonly endUs: Us; readonly regime: SegmentRegime; readonly kinematics: SegmentKinematics; readonly approval?: Approval; readonly revision: Revision }
 export interface Span { readonly id: SpanId; readonly startUs: Us; readonly endUs: Us; readonly policy: SpanPolicy; readonly approval?: Approval; readonly revision: Revision }

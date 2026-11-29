@@ -3,17 +3,28 @@ export type Us = Brand<number, "Us">;
 export type SampleIndex = Brand<number, "SampleIndex">;
 export type Revision = Brand<number, "Revision">;
 export type TxId = Brand<number, "TxId">;
-export type EntityKind = "beat" | "unbeat" | "sound" | "sound_class" | "boundary" | "segment" | "span" | "approval" | "offer";
+export type EntityKind =
+  | "beat"
+  | "unbeat"
+  | "sound"
+  | "boundary"
+  | "segment"
+  | "span"
+  | "approval"
+  | "offer"
+  | "offer_proposal"
+  | "offer_group";
 export type EntityId<K extends EntityKind = EntityKind> = Brand<string, `EntityId:${K}`>;
 export type BeatId = EntityId<"beat">;
 export type UnbeatId = EntityId<"unbeat">;
 export type SoundId = EntityId<"sound">;
-export type SoundClassId = EntityId<"sound_class">;
 export type BoundaryId = EntityId<"boundary">;
 export type SegmentId = EntityId<"segment">;
 export type SpanId = EntityId<"span">;
 export type ApprovalId = EntityId<"approval">;
 export type OfferId = EntityId<"offer">;
+export type OfferProposalId = EntityId<"offer_proposal">;
+export type OfferGroupId = EntityId<"offer_group">;
 
 export const US_PER_SEC = 1_000_000;
 export const US_PER_MS = 1_000;
@@ -22,7 +33,7 @@ export type KernelErrorCode =
   | "INVALID_SCALAR" | "OUT_OF_BOUNDS" | "DUPLICATE_ID" | "RETIRED_ID_REUSE"
   | "INVALID_PARTITION" | "MISSING_ENTITY" | "PROTECTED_CLAMP" | "PROTECTED_KEEP"
   | "PROTECTED_DOCUMENT" | "STALE_OFFER" | "SUPPRESSED_OFFER" | "BLOCKED_BY_DEPENDENCY"
-  | "INVALID_OFFER_STATE" | "INVALID_OPERATION";
+  | "CONFLICTING_OFFERS" | "INVALID_OFFER_STATE" | "INVALID_OPERATION";
 
 export class KernelError extends Error {
   readonly code: KernelErrorCode;

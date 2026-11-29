@@ -8,13 +8,19 @@ import {
   type DagNodeId,
   type DeltaOp,
   type OfferChallenge,
+  type OfferDraft,
+  type OfferGroupDraft,
   type OfferScopeKind,
   type OfferStatus,
+  type ProposalDraft,
   type ProvenanceKind,
+  type ReadStamp,
   type SegmentKinematics,
   type SegmentRegime,
   type SignalLane,
+  type SnapRole,
   type SoundFacet,
+  buildRangeReadStamp,
   createKernelSession,
   entityId,
   foldKernelJournal,
@@ -122,6 +128,12 @@ function translateOp(qop: unknown, txNum: number, isOffer: boolean): DeltaOp[] {
   }
   if (tag === "OpUpsertSound") {
     const sUs = us(unboxInt(p.startUs));
+    const eUs = us(unboxInt(p.endUs));
+    const rawAnchors = p.anchors !== undefined ? unboxSet(p.anchors, unboxInt).sort((a, b) => a - b) : [unboxInt(p.startUs)];
+    const anchors = rawAnchors.map((at) => ({
+      role: (at === eUs && at > sUs && rawAnchors.length > 1 ? "release" : "transient_attack") as SnapRole,
+      atUs: us(at),
+    }));
     const clamped = unboxSet(p.clampedFacets, (x) => mapFacet(unboxTag(x)));
     const observed = unboxSet(p.observedFacets, (x) => mapFacet(unboxTag(x)));
     const facetIntents: Partial<Record<SoundFacet, ConstraintIntent | null>> = {};
@@ -132,10 +144,10 @@ function translateOp(qop: unknown, txNum: number, isOffer: boolean): DeltaOp[] {
         kind: "upsert_sound",
         id: entityId("sound", `e${unboxInt(p.id)}`),
         startUs: sUs,
-        endUs: us(unboxInt(p.endUs)),
+        endUs: eUs,
         endKind: p.endEstimated === true ? "estimated" : "observed",
         ...(!isOffer ? { provenanceKind: mapProvKind(unboxTag(p.provKind)) } : {}),
-        anchors: [{ role: "transient_attack", atUs: sUs }],
+        anchors,
         ...(Object.keys(facetIntents).length > 0 ? { facetIntents } : {}),
       },
     ];
@@ -211,13 +223,13 @@ function translateOp(qop: unknown, txNum: number, isOffer: boolean): DeltaOp[] {
   ];
 }
 
-describe("Quint ITF v2 Trace Conformance Replay", () => {
+describe("Quint ITF v2 Stage-1 Trace Conformance Replay", () => {
   const tracesDir = path.resolve(import.meta.dirname, "traces");
   const traceFiles = fs.readdirSync(tracesDir).filter((f) => f.endsWith(".itf.json")).sort();
-  assert.ok(traceFiles.length >= 8, "Expected >= 8 Quint ITF trace fixtures");
+  assert.ok(traceFiles.length >= 10, "Expected >= 10 Quint ITF trace fixtures");
 
   for (const file of traceFiles) {
-    it(`replays ${file} with step-by-step kernel, Offer-DAG, retract/unretract, decoupled revision & scheduler parity`, async () => {
+    it(`replays ${file} with step-by-step kernel, 3-layer Proposals/Groups, batch offers, 4-bar snap, retract/unretract, & tempo-free scheduler parity`, async () => {
       const traceJson = JSON.parse(fs.readFileSync(path.join(tracesDir, file), "utf8")) as { states: JsonObj[] };
       const initDoc = traceJson.states[0]!.doc as JsonObj;
       const initDur = unboxInt(initDoc.durationUs);
@@ -274,36 +286,82 @@ describe("Quint ITF v2 Trace Conformance Replay", () => {
             createdIds: unboxSet(stepVal.createdIds, (x) => `e${unboxInt(x)}`),
           });
         } else if (stepTag === "StepPublishOffers") {
-          session.publishOffers(
-            (stepVal.offers as JsonObj[]).map((qo) => {
-              const altGroup = unboxInt(qo.alternativeGroup);
+          const curState = session.getState();
+          const offerDraftById = new Map<number, OfferDraft & { readStamp: ReadStamp }>();
+          for (const qo of stepVal.offers as JsonObj[]) {
+            const numId = unboxInt(qo.id);
+            const altGroup = unboxInt(qo.alternativeGroup);
+            const entities = Object.fromEntries(unboxMap(qo.readRevisions, (k) => `e${unboxInt(k)}`, (v) => revision(unboxInt(v))));
+            const rbr = qo.readBeatRange as JsonObj | undefined;
+            let readStamp: ReadStamp;
+            if (rbr !== undefined && Boolean(rbr.active)) {
+              const rangeStamp = buildRangeReadStamp(curState, rangeUs(unboxInt(rbr.startUs), unboxInt(rbr.endUs)), ["beats"]);
+              readStamp = { layers: {}, entities, ...(rangeStamp.ranges !== undefined ? { ranges: rangeStamp.ranges } : {}) };
+            } else {
+              readStamp = { layers: {}, entities };
+            }
+            offerDraftById.set(numId, {
+              id: entityId("offer", `e${numId}`),
+              scope: { kind: mapScopeKind(unboxTag(qo.scopeKind)), range: rangeUs(0, dur) },
+              dependsOn: (qo.dependsOn as unknown[]).map((d) => entityId("offer", `e${unboxInt(d)}`)),
+              conflictsWith: unboxSet(qo.conflictsWith, (c) => entityId("offer", `e${unboxInt(c)}`)),
+              supersedes: unboxSet(qo.supersedes, (s) => entityId("offer", `e${unboxInt(s)}`)),
+              ...(altGroup > 0 ? { alternativeGroup: String(altGroup) } : {}),
+              delta: { ops: (qo.ops as unknown[]).flatMap((o) => translateOp(o, 1, true)) },
+              challenges: parseChallenges(qo.challenges),
+              readStamp,
+            });
+          }
+
+          const rawProposals = (stepVal.proposals as JsonObj[] | undefined) ?? [];
+          if (rawProposals.length === 0) {
+            session.publishOffers(Array.from(offerDraftById.values()));
+          } else {
+            const claimed = new Set<number>();
+            const proposalDrafts: ProposalDraft[] = rawProposals.map((qp) => {
+              const pAlt = unboxInt(qp.alternativeGroup);
+              const directNums = (qp.offerIds as unknown[]).map(unboxInt);
+              for (const n of directNums) claimed.add(n);
+              const groups: OfferGroupDraft[] = (qp.groups as JsonObj[]).map((qg) => {
+                const gAlt = unboxInt(qg.alternativeGroup);
+                const gNums = (qg.offerIds as unknown[]).map(unboxInt);
+                for (const n of gNums) claimed.add(n);
+                return {
+                  id: entityId("offer_group", `e${unboxInt(qg.id)}`),
+                  ...(gAlt > 0 ? { alternativeGroup: String(gAlt) } : {}),
+                  offers: gNums.map((n) => offerDraftById.get(n)!),
+                };
+              });
+              const supProps = unboxSet(qp.supersedesProposals, (sp) => entityId("offer_proposal", `e${unboxInt(sp)}`));
               return {
-                id: entityId("offer", `e${unboxInt(qo.id)}`),
-                batchId: String(unboxInt(qo.batchId)),
-                scope: { kind: mapScopeKind(unboxTag(qo.scopeKind)), range: rangeUs(0, dur) },
-                dependsOn: (qo.dependsOn as unknown[]).map((d) => entityId("offer", `e${unboxInt(d)}`)),
-                conflictsWith: unboxSet(qo.conflictsWith, (c) => entityId("offer", `e${unboxInt(c)}`)),
-                supersedes: unboxSet(qo.supersedes, (s) => entityId("offer", `e${unboxInt(s)}`)),
-                ...(altGroup > 0 ? { alternativeGroup: String(altGroup) } : {}),
-                delta: { ops: (qo.ops as unknown[]).flatMap((o) => translateOp(o, 1, true)) },
-                challenges: parseChallenges(qo.challenges),
-                readStamp: {
-                  layers: {},
-                  entities: Object.fromEntries(unboxMap(qo.readRevisions, (k) => `e${unboxInt(k)}`, (v) => revision(unboxInt(v)))),
-                },
+                id: entityId("offer_proposal", `e${unboxInt(qp.id)}`),
+                scope: { kind: mapScopeKind(unboxTag(qp.scopeKind)), range: rangeUs(0, dur) },
+                ...(pAlt > 0 ? { alternativeGroup: String(pAlt) } : {}),
+                ...(supProps.length > 0 ? { supersedesProposals: supProps } : {}),
+                offers: directNums.map((n) => offerDraftById.get(n)!),
+                groups,
               };
-            }),
-          );
-        } else if (stepTag === "StepAcceptOffer") {
-          session.acceptOffer(entityId("offer", `e${unboxInt(stepVal.offerId)}`), parseChallenges(stepVal.authorizations) as ChallengeAuthorization[]);
-        } else if (stepTag === "StepRejectOffer") {
-          session.rejectOffer(entityId("offer", `e${unboxInt(stepVal.offerId)}`));
+            });
+            const unclaimed = Array.from(offerDraftById.entries()).filter(([k]) => !claimed.has(k)).map(([, v]) => v);
+            assert.equal(unclaimed.length, 0, "Expected all published offers in proposal step to belong to proposals");
+            session.publishProposals(proposalDrafts);
+          }
+        } else if (stepTag === "StepAcceptOffers") {
+          const targetIds = (stepVal.targetOfferIds as unknown[]).map((x) => entityId("offer", `e${unboxInt(x)}`));
+          session.acceptOffers(targetIds, parseChallenges(stepVal.authorizations) as ChallengeAuthorization[]);
+        } else if (stepTag === "StepRejectOffers") {
+          const offerIds = (stepVal.offerIds as unknown[]).map((x) => entityId("offer", `e${unboxInt(x)}`));
+          session.rejectOffers(offerIds);
         } else if (stepTag === "StepRetract") {
           session.retract(txId(unboxInt(stepVal.targetTxId)));
         } else if (stepTag === "StepUnretract") {
           session.unretract(txId(unboxInt(stepVal.targetTxId)));
         } else if (stepTag === "StepSchedEnqueue") {
           void session.scheduler.schedule({ lane: mapLane(unboxTag(stepVal.lane)), scope: rangeUs(0, dur), scopeKey: "global" });
+          await flush();
+        } else if (stepTag === "StepSchedEnqueueTargeted") {
+          const targets = unboxSet(stepVal.targets, (n) => mapNode(unboxTag(n)));
+          void session.scheduler.schedule({ lane: mapLane(unboxTag(stepVal.lane)), scope: rangeUs(0, dur), scopeKey: "global", targets });
           await flush();
         } else if (stepTag === "StepSchedCancel") {
           session.scheduler.cancelLane(mapLane(unboxTag(stepVal.lane)), "global");
@@ -353,14 +411,16 @@ describe("Quint ITF v2 Trace Conformance Replay", () => {
                 .map(([f, val]) => `${f}:${val}`)
                 .sort()
                 .join(",");
-              return [s.id, s.startUs, s.endUs, s.endKind, facets];
+              const anchorPts = Array.from(new Set(s.anchors.map((a) => a.atUs))).sort((a, b) => a - b).join(",");
+              return [s.id, s.startUs, s.endUs, s.endKind, anchorPts, facets];
             })
             .sort(),
           unboxMap(qDoc.sounds, (k) => `e${unboxInt(k)}`, (v) => v as JsonObj)
             .map(([id, s]) => {
               const clamped = unboxSet(s.clampedFacets, (x) => `${mapFacet(unboxTag(x))}:clamp`);
               const observed = unboxSet(s.observedFacets, (x) => `${mapFacet(unboxTag(x))}:observe`);
-              return [id, unboxInt(s.startUs), unboxInt(s.endUs), s.endEstimated === true ? "estimated" : "observed", [...clamped, ...observed].sort().join(",")];
+              const anchorPts = unboxSet(s.anchors, unboxInt).sort((a, b) => a - b).join(",");
+              return [id, unboxInt(s.startUs), unboxInt(s.endUs), s.endEstimated === true ? "estimated" : "observed", anchorPts, [...clamped, ...observed].sort().join(",")];
             })
             .sort(),
         );
@@ -396,6 +456,13 @@ describe("Quint ITF v2 Trace Conformance Replay", () => {
           );
         }
 
+        const qProposals = unboxMap(frame.proposals, (k) => entityId("offer_proposal", `e${unboxInt(k)}`), (v) => v as JsonObj);
+        assert.equal(st.offerProposals.size, qProposals.length);
+        for (const [pid] of qProposals) {
+          assert.ok(st.offerProposals.has(pid), `Missing proposal ${pid}`);
+          assert.ok(session.proposalStates().has(pid), `Missing evaluated proposal state ${pid}`);
+        }
+
         const qSched = frame.sched as JsonObj;
         assert.equal(session.scheduler.isDisposed, Boolean(qSched.disposed));
         const expFlight = new Set(unboxSet(qSched.inFlightNodes, (n) => mapNode(unboxTag(n))));
@@ -403,7 +470,15 @@ describe("Quint ITF v2 Trace Conformance Replay", () => {
           assert.equal(session.scheduler.isNodeInFlight(n, n === "evidence" ? "default" : "global"), expFlight.has(n));
         }
         const hasCacheMap = new Map(unboxMap(qSched.hasCache, (k) => mapNode(unboxTag(k)), Boolean));
+        const cachedStampMap = new Map(unboxMap(qSched.cachedStamp, (k) => mapNode(unboxTag(k)), (v) => v as JsonObj));
         assert.equal(session.scheduler.hasCachedNode("evidence"), !Boolean(qSched.disposed) && Boolean(hasCacheMap.get("evidence")));
+        const soundsStamp = cachedStampMap.get("sounds")!;
+        const qSoundsValid =
+          !Boolean(qSched.disposed) &&
+          Boolean(hasCacheMap.get("sounds")) &&
+          unboxInt(soundsStamp.soundsRev) === st.layerRevisions.sounds &&
+          unboxInt(soundsStamp.rejectionsRev) === st.suppressedRejections.length;
+        assert.equal(session.scheduler.hasCachedNode("sounds", "global"), qSoundsValid);
         assert.equal(session.scheduler.droppedStaleCompletions, unboxInt(qSched.fencedDropCount));
       }
 
@@ -415,6 +490,7 @@ describe("Quint ITF v2 Trace Conformance Replay", () => {
       assert.deepEqual(Array.from(hydrated.beats.entries()), Array.from(finalState.beats.entries()));
       assert.deepEqual(hydrated.segments, finalState.segments);
       assert.deepEqual(Array.from(hydrated.offers.entries()), Array.from(finalState.offers.entries()));
+      assert.deepEqual(Array.from(hydrated.offerProposals.entries()), Array.from(finalState.offerProposals.entries()));
       assert.deepEqual(Array.from(hydrated.retractedTxIds), Array.from(finalState.retractedTxIds));
       assert.deepEqual(Array.from(hydrated.orphanedTxIds), Array.from(finalState.orphanedTxIds));
     });

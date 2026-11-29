@@ -1,8 +1,9 @@
 import { findSegment } from "../signals/store.ts";
 import {
   type BeatId, type BoundaryId, type ChallengeAuthorization, type ChallengeKind, type ConstraintIntent,
-  type DeltaOp, KernelError, type KernelState, type OfferChallenge, type Sound, type SoundClassId,
-  type SoundFacet, type SoundId, type SpanId, type TransitionOriginContext, type UnbeatId, type Us,
+  type DeltaOp, KernelError, type KernelState, type OfferChallenge, type OfferGroup, type OfferId,
+  type OfferProposalId, type Sound, type SoundFacet, type SoundId, type SpanId,
+  type TransitionOriginContext, type UnbeatId, type Us,
 } from "../types/index.ts";
 
 const ALL_FACETS: readonly SoundFacet[] = ["occurrence", "anchor", "voice", "span"];
@@ -26,7 +27,7 @@ export function projectInterval(s: KernelState, lo: Us, hi: Us): string {
     .map((b) => `${b.id}@${b.atUs}[${b.boundTo ? `${b.boundTo.soundId}:${b.boundTo.anchorRole}:${b.boundTo.anchorAtUs}` : ""}](${b.flags?.downbeat ?? false},${b.flags?.phraseReset ?? false},${b.flags?.fermata ?? false})`).sort();
   const unbeats = Array.from(s.unbeats.values()).filter((u) => u.atUs >= lo && u.atUs <= hi).map((u) => `${u.id}@${u.atUs}`).sort();
   const sounds = Array.from(s.sounds.values()).filter((x) => x.startUs <= hi && x.endUs >= lo)
-    .map((x) => `${x.id}:${x.startUs}-${x.endUs}:${x.endKind}:${x.voiceGroupId ?? ""}:${x.classId ?? ""}[${x.anchors.map((a) => `${a.role}@${a.atUs}`).join(",")}]`).sort();
+    .map((x) => `${x.id}:${x.startUs}-${x.endUs}:${x.endKind}:${x.voiceGroupId ?? ""}[${x.anchors.map((a) => `${a.role}@${a.atUs}`).join(",")}]`).sort();
   return [bnds, segs, beats, unbeats, sounds].map((x) => x.join("|")).join("#");
 }
 
@@ -51,12 +52,41 @@ function checkSegmentPartition(after: KernelState, dur: Us): void {
   }
 }
 
+function collectGroupIdsInto(groups: readonly OfferGroup[], target: string[]): void {
+  for (const g of groups) {
+    target.push(g.id);
+    if (g.groups !== undefined) collectGroupIdsInto(g.groups, target);
+  }
+}
+
+function countGroupIdMatches(groups: readonly OfferGroup[], id: string): number {
+  let c = 0;
+  for (const g of groups) {
+    if (g.id === id) c += 1;
+    if (g.groups !== undefined) c += countGroupIdMatches(g.groups, id);
+  }
+  return c;
+}
+
 function countIdOccurrences(s: KernelState, id: string): number {
   let c = (s.beats.has(id as BeatId) ? 1 : 0) + (s.unbeats.has(id as UnbeatId) ? 1 : 0) + (s.sounds.has(id as SoundId) ? 1 : 0) +
-    (s.soundClasses.has(id as SoundClassId) ? 1 : 0) + (s.boundaries.has(id as BoundaryId) ? 1 : 0) +
-    (s.spans.has(id as SpanId) ? 1 : 0) + (s.retiredIds.has(id) ? 1 : 0);
+    (s.boundaries.has(id as BoundaryId) ? 1 : 0) + (s.spans.has(id as SpanId) ? 1 : 0) +
+    (s.offers.has(id as OfferId) ? 1 : 0) + (s.offerProposals.has(id as OfferProposalId) ? 1 : 0) +
+    (s.retiredIds.has(id) ? 1 : 0);
   for (const g of s.segments) if (g.id === id) c += 1;
+  for (const p of s.offerProposals.values()) c += countGroupIdMatches(p.groups, id);
   return c;
+}
+
+function checkSoundBounds(x: Sound, dur: Us): void {
+  if (x.startUs < 0 || x.endUs <= x.startUs || x.endUs > dur) {
+    throw new KernelError("OUT_OF_BOUNDS", `Sound ${x.id} out of bounds`);
+  }
+  for (const a of x.anchors) {
+    if (a.atUs < x.startUs || a.atUs > x.endUs) {
+      throw new KernelError("OUT_OF_BOUNDS", `Anchor on sound ${x.id} at ${a.atUs} outside [${x.startUs}, ${x.endUs}]`);
+    }
+  }
 }
 
 function collectTouchedInfo(before: KernelState, after: KernelState, ops: readonly DeltaOp[]) {
@@ -102,8 +132,10 @@ export function verifyTransitionLaws(before: KernelState, after: KernelState, co
   const touched = incremental ? collectTouchedInfo(before, after, ops) : undefined;
 
   if (!incremental) {
+    const groupIds: string[] = [];
+    for (const p of after.offerProposals.values()) collectGroupIdsInto(p.groups, groupIds);
     const seen = new Set<string>();
-    for (const keys of [after.beats.keys(), after.unbeats.keys(), after.sounds.keys(), after.soundClasses.keys(), after.boundaries.keys(), after.segments.map((g) => g.id), after.spans.keys(), after.retiredIds]) {
+    for (const keys of [after.beats.keys(), after.unbeats.keys(), after.sounds.keys(), after.boundaries.keys(), after.segments.map((g) => g.id), after.spans.keys(), after.offers.keys(), after.offerProposals.keys(), groupIds, after.retiredIds]) {
       for (const k of keys) {
         if (seen.has(k)) throw new KernelError(before.retiredIds.has(k) ? "RETIRED_ID_REUSE" : "DUPLICATE_ID", `Duplicate or retired ID '${k}'`);
         seen.add(k);
@@ -111,7 +143,7 @@ export function verifyTransitionLaws(before: KernelState, after: KernelState, co
     }
     for (const b of after.beats.values()) if (b.atUs < 0 || b.atUs > dur) throw new KernelError("OUT_OF_BOUNDS", `Beat ${b.id} out of bounds`);
     for (const u of after.unbeats.values()) if (u.atUs < 0 || u.atUs > dur) throw new KernelError("OUT_OF_BOUNDS", `Unbeat ${u.id} out of bounds`);
-    for (const x of after.sounds.values()) if (x.startUs < 0 || x.endUs <= x.startUs || x.endUs > dur) throw new KernelError("OUT_OF_BOUNDS", `Sound ${x.id} out of bounds`);
+    for (const x of after.sounds.values()) checkSoundBounds(x, dur);
     for (const p of after.spans.values()) if (p.startUs < 0 || p.endUs <= p.startUs || p.endUs > dur) throw new KernelError("OUT_OF_BOUNDS", `Span ${p.id} out of bounds`);
     checkSegmentPartition(after, dur);
   } else {
@@ -122,7 +154,7 @@ export function verifyTransitionLaws(before: KernelState, after: KernelState, co
       const u = after.unbeats.get(id as UnbeatId);
       if (u && (u.atUs < 0 || u.atUs > dur)) throw new KernelError("OUT_OF_BOUNDS", `Unbeat ${u.id} out of bounds`);
       const x = after.sounds.get(id as SoundId);
-      if (x && (x.startUs < 0 || x.endUs <= x.startUs || x.endUs > dur)) throw new KernelError("OUT_OF_BOUNDS", `Sound ${x.id} out of bounds`);
+      if (x) checkSoundBounds(x, dur);
       const p = after.spans.get(id as SpanId);
       if (p && (p.startUs < 0 || p.endUs <= p.startUs || p.endUs > dur)) throw new KernelError("OUT_OF_BOUNDS", `Span ${p.id} out of bounds`);
     }
@@ -133,7 +165,7 @@ export function verifyTransitionLaws(before: KernelState, after: KernelState, co
   if (hasReset) throw new KernelError("INVALID_OPERATION", "Offers cannot reset entities");
   const checkIds = touched
     ? touched.ids
-    : new Set<string>([...before.beats.keys(), ...after.beats.keys(), ...before.unbeats.keys(), ...after.unbeats.keys(), ...before.sounds.keys(), ...after.sounds.keys(), ...before.soundClasses.keys(), ...after.soundClasses.keys(), ...before.boundaries.keys(), ...after.boundaries.keys(), ...before.spans.keys(), ...after.spans.keys()]);
+    : new Set<string>([...before.beats.keys(), ...after.beats.keys(), ...before.unbeats.keys(), ...after.unbeats.keys(), ...before.sounds.keys(), ...after.sounds.keys(), ...before.boundaries.keys(), ...after.boundaries.keys(), ...before.spans.keys(), ...after.spans.keys()]);
   const { challenges: chs, authorizations: auths } = context;
 
   for (const id of checkIds) {
@@ -164,9 +196,6 @@ export function verifyTransitionLaws(before: KernelState, after: KernelState, co
       throw new KernelError("PROTECTED_CLAMP", `Protected clamped boundary ${bbnd.id}`);
     }
 
-    const [bsc, nsc] = [before.soundClasses.get(id as SoundClassId), after.soundClasses.get(id as SoundClassId)];
-    if (nsc && nsc !== bsc && nsc.provenance.kind !== "offer") throw new KernelError("INVALID_OPERATION", `Offer unauthorized soundClass ${nsc.id}`);
-
     const [bs, ns] = [before.sounds.get(id as SoundId), after.sounds.get(id as SoundId)];
     if (ns && ns !== bs) {
       if (ns.provenance.kind !== "offer" || ALL_FACETS.some((f) => intentRank(ns.intents?.[f]) > intentRank(bs?.intents?.[f]))) {
@@ -177,7 +206,7 @@ export function verifyTransitionLaws(before: KernelState, after: KernelState, co
       for (const f of ALL_FACETS) {
         if (bs.intents[f] !== "clamp") continue;
         const ok = ns !== undefined && ns.intents?.[f] === "clamp" &&
-          (f === "anchor" || f === "occurrence" ? ns.startUs === bs.startUs && sameAnchors(ns.anchors, bs.anchors) : f === "voice" ? ns.voiceGroupId === bs.voiceGroupId && ns.classId === bs.classId : ns.endUs === bs.endUs && ns.endKind === bs.endKind);
+          (f === "anchor" || f === "occurrence" ? ns.startUs === bs.startUs && sameAnchors(ns.anchors, bs.anchors) : f === "voice" ? ns.voiceGroupId === bs.voiceGroupId : ns.endUs === bs.endUs && ns.endKind === bs.endKind);
         if (!ok && !hasChallengeAuth(chs, auths, "override_sound_facet", bs.id, f)) throw new KernelError("PROTECTED_CLAMP", `Protected clamped '${f}' facet on sound ${bs.id}`);
       }
     }

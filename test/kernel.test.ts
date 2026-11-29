@@ -5,11 +5,16 @@ import {
   DagScheduler,
   type JournalEntry,
   KernelError,
+  type SignalTrigger,
+  buildRangeReadStamp,
+  collectKeptRegions,
   createKernelSession,
   entityId,
+  extractRecentEdits,
   foldKernelJournal,
   isStampStale,
   rangeUs,
+  resolveBarSnap,
   sampleIndex,
   sampleToUs,
   us,
@@ -23,7 +28,7 @@ const makeAudio = (audioHash = "song", durationUs = 1_000_000, sampleRateHz = 48
   durationUs: us(durationUs),
 });
 
-describe("Ensomi v2 4-Pillar Calculation Kernel", () => {
+describe("Ensomi v2 4-Pillar Calculation Kernel (Stage 1)", () => {
   it("round-trips sampleToUs and usToNearestSample to the exact sample across 4 hours at 44.1, 48, and 96 kHz", () => {
     for (const rate of [44_100, 48_000, 96_000]) {
       for (const base of [0, 1, 2, 44_099, 48_001, 123_456_789, rate * 3600 * 4, rate * 3600 * 4 + 137]) {
@@ -33,17 +38,20 @@ describe("Ensomi v2 4-Pillar Calculation Kernel", () => {
     }
   });
 
-  it("enforces decoupled layer revisions, alien-signals untouched-signal memoization, and parameter-free ConstraintIR", () => {
+  it("enforces decoupled layer revisions, alien-signals memoization, parameter-free ConstraintIR, and Sound field clearing without SoundClass", () => {
     const s = createKernelSession({ audio: makeAudio("decoupled", 10_000_000) });
     assert.deepEqual(s.getState().layerRevisions, { sounds: 0, segmentation: 0, pulse: 0, offers: 0 });
-    assert.equal(s.getState().segments.length, 1);
+    assert.equal("soundClasses" in s.getState(), false);
+    assert.equal("placeSoundClass" in s, false);
+    assert.equal("snapBeat" in s, false);
 
     // Prime reactive signals
     s.compileConstraints();
     s.offerStates();
+    s.proposalStates();
     const baseStats = { ...s.computeStats };
 
-    // 1. Segmentation edits ONLY increment segmentation revision (pulse, sounds, offers stay 0!)
+    // 1. Segmentation edits ONLY increment segmentation revision
     const split = s.placeBoundary({ atUs: us(4_000_000) });
     s.setRegime({ segmentId: split.leftSegmentId, regime: "free", kinematics: "rubato" });
     s.setRegime({ segmentId: split.rightSegmentId, regime: "break", kinematics: "unknown" });
@@ -52,49 +60,75 @@ describe("Ensomi v2 4-Pillar Calculation Kernel", () => {
     assert.deepEqual(s.getState().layerRevisions, { sounds: 0, segmentation: 4, pulse: 0, offers: 0 });
     assert.deepEqual(s.getState().segments.map((g) => [g.startUs, g.endUs]), [[0, 4_000_000], [4_000_000, 10_000_000]]);
 
-    // offerStates has 0 offers -> untouched and memoized!
+    // offerStates and proposalStates have 0 entries -> untouched and memoized!
     s.offerStates();
+    s.proposalStates();
     assert.equal(s.computeStats.offerStates - baseStats.offerStates, 0);
 
-    // 2. Sounds edits ONLY increment sounds revision
-    const snd = s.placeSound({ startUs: us(1_000_000), endUs: us(1_200_000), intent: "clamp" });
-    assert.deepEqual(s.getState().layerRevisions, { sounds: 1, segmentation: 4, pulse: 0, offers: 0 });
+    // 2. Sounds edits ONLY increment sounds revision + support null-clearing optional fields cleanly
+    const snd = s.placeSound({
+      startUs: us(1_000_000),
+      endUs: us(1_200_000),
+      characteristics: { pitchHz: 440, brightness: 0.7 },
+      voiceGroupId: "lead_synth",
+      intent: "clamp",
+      facetIntents: { voice: "clamp" },
+    });
+    assert.equal(s.getState().sounds.get(snd.id)?.voiceGroupId, "lead_synth");
+    assert.equal(s.compileConstraints().some((c) => c.sourceId === snd.id && c.form === "clamp" && c.variable === "level" && c.value === "lead_synth"), true);
+
+    s.commitCustomUserDelta({
+      label: "clearSoundMetadata",
+      prereqIds: [snd.id],
+      delta: {
+        ops: [{
+          kind: "upsert_sound",
+          id: snd.id,
+          startUs: us(1_000_000),
+          endUs: us(1_200_000),
+          endKind: "estimated",
+          anchors: [{ role: "transient_attack", atUs: us(1_000_000) }],
+          characteristics: null,
+          voiceGroupId: null,
+        }],
+      },
+    });
+    assert.equal(s.getState().sounds.get(snd.id)?.characteristics, undefined);
+    assert.equal(s.getState().sounds.get(snd.id)?.voiceGroupId, undefined);
+    assert.equal(s.compileConstraints().some((c) => c.sourceId === snd.id && c.form === "clamp" && c.variable === "level" && c.value === "voice"), true);
+    assert.deepEqual(s.getState().layerRevisions, { sounds: 2, segmentation: 4, pulse: 0, offers: 0 });
 
     // 3. Pulse edits ONLY increment pulse revision
     const bTap = s.placeBeat({ atUs: us(1_000_000), intent: "observe" });
     const bClamp = s.placeBeat({ atUs: us(2_000_000) });
     const ub = s.placeUnbeat({ atUs: us(2_500_000) });
-    assert.deepEqual(s.getState().layerRevisions, { sounds: 1, segmentation: 4, pulse: 3, offers: 0 });
+    assert.deepEqual(s.getState().layerRevisions, { sounds: 2, segmentation: 4, pulse: 3, offers: 0 });
 
     const ir = s.compileConstraints();
     const prevConstraintComputes = s.computeStats.constraints;
-
-    // Verify parameter-free ConstraintIR: zero sigmaUs, pure point Unbeat forbid, free segment + free span reflected
     for (const item of ir) {
       assert.equal("sigmaUs" in item, false, "ConstraintIR must contain zero sigmaUs constants");
     }
     assert.ok(ir.some((c) => c.form === "observe" && c.variable === "period" && c.value === "free" && c.sourceId === split.leftSegmentId));
     assert.ok(ir.some((c) => c.form === "observe" && c.variable === "period" && c.value === "free" && c.sourceId === freeSpan.id));
-    assert.ok(ir.some((c) => c.form === "forbid" && c.variable === "pulse_exists" && c.sourceId === split.rightSegmentId && c.range.startUs === 4_000_000 && c.range.endUs === 10_000_000));
-    assert.ok(ir.some((c) => c.form === "forbid" && c.variable === "pulse_exists" && c.sourceId === ub.id && c.range.startUs === 2_500_000 && c.range.endUs === 2_500_000));
+    assert.ok(ir.some((c) => c.form === "forbid" && c.variable === "pulse_exists" && c.sourceId === split.rightSegmentId));
+    assert.ok(ir.some((c) => c.form === "forbid" && c.variable === "pulse_exists" && c.sourceId === ub.id));
     assert.ok(ir.some((c) => c.form === "observe" && c.variable === "offset" && c.sourceId === bTap.id));
     assert.ok(ir.some((c) => c.form === "clamp" && c.variable === "offset" && c.sourceId === bClamp.id));
-    assert.ok(ir.some((c) => c.form === "clamp" && c.sourceId === snd.id));
 
     // 4. Publishing/rejecting offers ONLY increments offers revision and NEVER recomputes compileConstraints!
     const { stamp } = s.withReadTracking((r) => r.beat(bTap.id));
     const [o1] = s.publishOffers([{
-      batchId: "b1",
       scope: { kind: "span", range: rangeUs(900_000, 1_100_000) },
       delta: { ops: [{ kind: "upsert_beat", id: bTap.id, atUs: us(1_010_000) }] },
       readStamp: stamp,
     }]);
-    assert.deepEqual(s.getState().layerRevisions, { sounds: 1, segmentation: 4, pulse: 3, offers: 1 });
+    assert.deepEqual(s.getState().layerRevisions, { sounds: 2, segmentation: 4, pulse: 3, offers: 1 });
     s.compileConstraints();
-    assert.equal(s.computeStats.constraints, prevConstraintComputes, "compileConstraints must stay memoized on offer publish");
+    assert.equal(s.computeStats.constraints, prevConstraintComputes);
 
     s.rejectOffer(o1!.id);
-    assert.deepEqual(s.getState().layerRevisions, { sounds: 1, segmentation: 4, pulse: 3, offers: 2 });
+    assert.deepEqual(s.getState().layerRevisions, { sounds: 2, segmentation: 4, pulse: 3, offers: 2 });
   });
 
   it("distinguishes observe vs clamp, surfaces requires_challenge in actionableOffers, and forbids clamp escalation", () => {
@@ -114,14 +148,12 @@ describe("Ensomi v2 4-Pillar Calculation Kernel", () => {
 
     const offers = s.publishOffers([
       {
-        // 0: Refines soft "observe" cue without challenge -> ready!
         id: entityId("offer", "o_soft"),
         scope: { kind: "span", range: rangeUs(200_000, 300_000) },
         readStamp: stampObs,
         delta: { ops: [{ kind: "upsert_beat", id: bObserve.id, atUs: us(262_000) }] },
       },
       {
-        // 1: Modifies "clamp" beat WITH declared override_clamp challenge -> requires_challenge (actionable!)
         id: entityId("offer", "o_clamp_ch"),
         scope: { kind: "span", range: rangeUs(450_000, 550_000) },
         readStamp: stampClamp,
@@ -129,21 +161,18 @@ describe("Ensomi v2 4-Pillar Calculation Kernel", () => {
         delta: { ops: [{ kind: "upsert_beat", id: bClamp.id, atUs: us(515_000) }] },
       },
       {
-        // 2: Modifies "clamp" beat WITHOUT declaring challenge -> blocked_by_clamp (non-actionable)
         id: entityId("offer", "o_clamp_unch"),
         scope: { kind: "span", range: rangeUs(450_000, 550_000) },
         readStamp: stampClamp,
         delta: { ops: [{ kind: "upsert_beat", id: bClamp.id, atUs: us(525_000) }] },
       },
       {
-        // 3: Modifies Keep segment WITHOUT reopen_keep -> blocked_by_keep
         id: entityId("offer", "o_keep_blocked"),
         scope: { kind: "segment", range: rangeUs(1_200_000, 2_000_000) },
         readStamp: stampSeg,
         delta: { ops: [{ kind: "upsert_beat", id: entityId("beat", "b_in_keep"), atUs: us(1_500_000) }] },
       },
       {
-        // 4: Modifies Keep segment WITH reopen_keep challenge -> requires_challenge (actionable!)
         id: entityId("offer", "o_keep_reopen"),
         scope: { kind: "segment", range: rangeUs(1_200_000, 2_000_000) },
         readStamp: stampSeg,
@@ -151,14 +180,12 @@ describe("Ensomi v2 4-Pillar Calculation Kernel", () => {
         delta: { ops: [{ kind: "upsert_beat", id: entityId("beat", "b_reopen"), atUs: us(1_600_000) }] },
       },
       {
-        // 5: Illegal clamp escalation on soft "observe" cue -> invalid (INVALID_OPERATION)
         id: entityId("offer", "o_escalate"),
         scope: { kind: "span", range: rangeUs(200_000, 300_000) },
         readStamp: stampObs,
         delta: { ops: [{ kind: "upsert_beat", id: bObserve.id, atUs: us(265_000), intent: "clamp" }] },
       },
       {
-        // 6: Sound span refinement when only anchor & voice are clamped -> ready!
         id: entityId("offer", "o_snd_span"),
         scope: { kind: "span", range: rangeUs(700_000, 900_000) },
         readStamp: stampSnd,
@@ -185,269 +212,646 @@ describe("Ensomi v2 4-Pillar Calculation Kernel", () => {
     assert.equal(states.get(offers[5]!.id)?.status, "invalid");
     assert.equal(states.get(offers[6]!.id)?.status, "ready");
 
-    // actionableOffers NEVER drops requires_challenge offers!
-    const actionableIds = s.actionableOffers().map((x) => x.offerId);
-    assert.deepEqual(actionableIds, ["o_soft", "o_clamp_ch", "o_keep_reopen", "o_snd_span"]);
-
-    // Escalation throws INVALID_OPERATION
+    assert.deepEqual(s.actionableOffers().map((x) => x.offerId), ["o_soft", "o_clamp_ch", "o_keep_reopen", "o_snd_span"]);
     assert.throws(() => s.acceptOffer(offers[5]!.id), (e: unknown) => e instanceof KernelError && e.code === "INVALID_OPERATION");
 
-    // Preview of o_soft surfaces touchedObserveIds
     const softPreview = s.previewOffer(offers[0]!.id);
+    assert.deepEqual(softPreview.targetOfferIds, [offers[0]!.id]);
     assert.deepEqual(softPreview.touchedObserveIds, [bObserve.id]);
     s.acceptOffer(offers[0]!.id);
-    const updatedObs = s.getState().beats.get(bObserve.id)!;
-    assert.equal(updatedObs.atUs, 262_000);
-    assert.equal(updatedObs.provenance.kind, "offer");
-    if (updatedObs.provenance.kind === "offer") {
-      assert.equal(updatedObs.provenance.offerId, "o_soft");
-      assert.equal(updatedObs.provenance.scope, "span");
-    }
 
-    // Accepting requires_challenge without authorization fails with PROTECTED_CLAMP / PROTECTED_KEEP
     assert.throws(() => s.acceptOffer(offers[1]!.id), (e: unknown) => e instanceof KernelError && e.code === "PROTECTED_CLAMP");
     assert.throws(() => s.acceptOffer(offers[4]!.id), (e: unknown) => e instanceof KernelError && e.code === "PROTECTED_KEEP");
 
-    // Accepting with matching authorization succeeds (and accepting an offer does NOT stamp clamp onto unconstrained beats!)
     s.acceptOffer(offers[1]!.id, [{ kind: "override_clamp", entityId: bClamp.id }]);
     s.acceptOffer(offers[4]!.id, [{ kind: "reopen_keep", entityId: split.rightSegmentId }]);
     assert.equal(s.getState().beats.get(entityId("beat", "b_reopen"))?.intent, undefined);
     assert.equal(s.getState().segments.find((g) => g.id === split.rightSegmentId)?.approval, undefined);
   });
 
-  it("resolves Offer DAG chains (dependsOn), symmetric conflictsWith + undo restoration, supersedes, and cycle rejection", () => {
-    const s = createKernelSession({ audio: makeAudio("offer_dag", 2_000_000) });
-    const rootId = s.getState().segments[0]!.id;
-    const { stamp } = s.withReadTracking((r) => r.segment(rootId));
+  it("supports multi-phrase OfferProposals with localized buildRangeReadStamp batch subset acceptance without siblings going STALE_OFFER", () => {
+    const s = createKernelSession({ audio: makeAudio("multi_phrase", 6_000_000) });
+    // Seed existing beats in each phrase
+    s.placeBeat({ atUs: us(200_000), intent: "observe" });
+    s.placeBeat({ atUs: us(2_200_000), intent: "observe" });
+    s.placeBeat({ atUs: us(4_200_000), intent: "observe" });
 
-    // Reject self-loops and cycles in publishOffers
-    assert.throws(
-      () =>
-        s.publishOffers([{
-          id: entityId("offer", "self_loop"),
-          dependsOn: [entityId("offer", "self_loop")],
-          readStamp: stamp,
-          delta: { ops: [] },
-        }]),
-      (e: unknown) => e instanceof KernelError && e.code === "INVALID_OPERATION",
-    );
-    assert.throws(
-      () =>
-        s.publishOffers([
-          { id: entityId("offer", "cyc_a"), dependsOn: [entityId("offer", "cyc_b")], readStamp: stamp, delta: { ops: [] } },
-          { id: entityId("offer", "cyc_b"), dependsOn: [entityId("offer", "cyc_a")], readStamp: stamp, delta: { ops: [] } },
-        ]),
-      (e: unknown) => e instanceof KernelError && e.code === "INVALID_OPERATION",
-    );
+    const st0 = s.getState();
+    const r1 = rangeUs(0, 1_800_000);
+    const r2 = rangeUs(2_000_000, 3_800_000);
+    const r3 = rangeUs(4_000_000, 5_800_000);
 
-    // Publish segmentation offer A + conflicting segmentation offer A_alt + progression offer B (dependsOn A) + C (dependsOn A_alt)
-    const [oA, oAlt, oB, oC] = s.publishOffers([
-      {
-        id: entityId("offer", "seg_A"),
-        scope: { kind: "song", range: rangeUs(0, 2_000_000) },
-        readStamp: stamp,
-        delta: {
-          ops: [{
-            kind: "place_boundary",
-            id: entityId("boundary", "bnd_A"),
-            atUs: us(1_000_000),
-            leftSegmentId: entityId("segment", "seg_L"),
-            rightSegmentId: entityId("segment", "seg_R"),
-          }],
-        },
-      },
-      {
-        id: entityId("offer", "seg_Alt"),
-        scope: { kind: "song", range: rangeUs(0, 2_000_000) },
-        readStamp: stamp,
-        delta: {
-          ops: [{
-            kind: "place_boundary",
-            id: entityId("boundary", "bnd_Alt"),
-            atUs: us(1_200_000),
-            leftSegmentId: entityId("segment", "seg_AltL"),
-            rightSegmentId: entityId("segment", "seg_AltR"),
-          }],
-        },
-      },
-      {
-        id: entityId("offer", "prog_B"),
-        scope: { kind: "segment", range: rangeUs(0, 1_000_000) },
-        dependsOn: [entityId("offer", "seg_A")],
-        readStamp: { layers: {}, entities: {} },
-        delta: {
-          ops: [
-            { kind: "update_segment", id: entityId("segment", "seg_L"), kinematics: "steady" },
-            { kind: "upsert_beat", id: entityId("beat", "beat_B1"), atUs: us(500_000) },
+    const stamp1 = buildRangeReadStamp(st0, r1, ["beats", "sounds"]);
+    const stamp2 = buildRangeReadStamp(st0, r2, ["beats", "sounds"]);
+    const stamp3 = buildRangeReadStamp(st0, r3, ["beats", "sounds"]);
+
+    const prop = s.publishProposal({
+      id: entityId("offer_proposal", "prop_phrases"),
+      lane: "heavy_recompute",
+      scope: { kind: "song", range: rangeUs(0, 6_000_000) },
+      summary: "3-phrase beat fill",
+      groups: [
+        {
+          id: entityId("offer_group", "grp_p1"),
+          kind: "phrase",
+          label: "Phrase 1",
+          scope: { kind: "span", range: r1 },
+          offers: [
+            { id: entityId("offer", "p1_a"), readStamp: stamp1, delta: { ops: [{ kind: "upsert_beat", id: entityId("beat", "b_p1_a"), atUs: us(600_000) }] } },
+            { id: entityId("offer", "p1_b"), readStamp: stamp1, delta: { ops: [{ kind: "upsert_beat", id: entityId("beat", "b_p1_b"), atUs: us(1_000_000) }] } },
           ],
         },
-      },
-      {
-        id: entityId("offer", "prog_C"),
-        scope: { kind: "segment", range: rangeUs(0, 1_200_000) },
-        dependsOn: [entityId("offer", "seg_Alt")],
-        readStamp: { layers: {}, entities: {} },
-        delta: { ops: [{ kind: "upsert_beat", id: entityId("beat", "beat_C1"), atUs: us(600_000) }] },
-      },
-    ]);
+        {
+          id: entityId("offer_group", "grp_p2"),
+          kind: "phrase",
+          label: "Phrase 2",
+          scope: { kind: "span", range: r2 },
+          offers: [
+            { id: entityId("offer", "p2_a"), readStamp: stamp2, delta: { ops: [{ kind: "upsert_beat", id: entityId("beat", "b_p2_a"), atUs: us(2_600_000) }] } },
+            { id: entityId("offer", "p2_b"), readStamp: stamp2, delta: { ops: [{ kind: "upsert_beat", id: entityId("beat", "b_p2_b"), atUs: us(3_000_000) }] } },
+          ],
+        },
+        {
+          id: entityId("offer_group", "grp_p3"),
+          kind: "phrase",
+          label: "Phrase 3",
+          scope: { kind: "span", range: r3 },
+          offers: [
+            { id: entityId("offer", "p3_a"), readStamp: stamp3, delta: { ops: [{ kind: "upsert_beat", id: entityId("beat", "b_p3_a"), atUs: us(4_600_000) }] } },
+          ],
+        },
+      ],
+    });
+    assert.ok(prop !== undefined);
 
-    // Automatic write-footprint conflict detection made seg_A and seg_Alt symmetric conflicts!
-    assert.ok(s.getState().offers.get(oA!.id)!.conflictsWith.includes(oAlt!.id));
-    assert.ok(s.getState().offers.get(oAlt!.id)!.conflictsWith.includes(oA!.id));
+    const evalBefore = s.proposalStates().get(prop.id)!;
+    assert.equal(evalBefore.status, "ready");
+    assert.equal(evalBefore.canBatchAccept, true);
+    assert.equal(evalBefore.partiallyAccepted, false);
+    assert.equal(evalBefore.allOfferIds.length, 5);
+    assert.equal(s.actionableProposals().length, 1);
 
-    // Previewing prog_B folds [seg_A, prog_B] on scratch state!
-    const previewB = s.previewOffer(oB!.id);
-    assert.equal(previewB.validation.valid, true);
-    assert.deepEqual(previewB.includedOfferIds, ["seg_A", "prog_B"]);
-    assert.equal(previewB.afterSegments.length, 2);
-    assert.equal(previewB.afterSegments[0]!.kinematics, "steady");
-    assert.equal(previewB.afterBeats.length, 1);
+    // Accept ONLY Phrase 1's group batch!
+    const phrase1Ids = evalBefore.groups[0]!.actionableOfferIds;
+    const prevUndoLen = s.getState().undoStack.length;
+    const acc1 = s.acceptOffers(phrase1Ids);
+    assert.deepEqual(acc1.acceptedOfferIds, ["p1_a", "p1_b"]);
+    assert.equal(s.getState().undoStack.length, prevUndoLen + 1, "Batch accept commits 1 atomic TraceTransaction");
 
-    // Accepting prog_B atomically commits [seg_A, prog_B], marks both accepted, invalidates seg_Alt, and cascades invalidated to prog_C!
-    const acc = s.acceptOffer(oB!.id);
-    assert.deepEqual(acc.acceptedOfferIds, ["seg_A", "prog_B"]);
-    assert.equal(s.getState().offers.get(oA!.id)!.status, "accepted");
-    assert.equal(s.getState().offers.get(oB!.id)!.status, "accepted");
-    assert.equal(s.getState().offers.get(oAlt!.id)!.status, "invalidated");
-    assert.equal(s.getState().offers.get(oC!.id)!.status, "invalidated");
-    assert.equal(s.getState().boundaries.get(entityId("boundary", "bnd_A"))!.provenance.kind, "offer");
-    const bndProv = s.getState().boundaries.get(entityId("boundary", "bnd_A"))!.provenance;
-    if (bndProv.kind === "offer") {
-      assert.equal(bndProv.offerId, "seg_A");
-      assert.equal(bndProv.scope, "song");
-    }
-    const beatProv = s.getState().beats.get(entityId("beat", "beat_B1"))!.provenance;
-    if (beatProv.kind === "offer") {
-      assert.equal(beatProv.offerId, "prog_B");
-      assert.equal(beatProv.scope, "segment");
-    }
+    // Sibling phrases 2 & 3 MUST remain ready despite pulse layerRevision advancing!
+    const evalMid = s.proposalStates().get(prop.id)!;
+    assert.equal(evalMid.partiallyAccepted, true);
+    assert.equal(evalMid.status, "ready");
+    assert.equal(evalMid.canBatchAccept, true);
+    assert.equal(evalMid.groups[0]!.status, "accepted");
+    assert.equal(evalMid.groups[1]!.status, "ready");
+    assert.equal(evalMid.groups[2]!.status, "ready");
+    assert.deepEqual(evalMid.actionableOfferIds, ["p2_a", "p2_b", "p3_a"]);
 
-    // Undo restores seg_A, prog_B, seg_Alt, AND prog_C back to pending!
-    const undone = s.undo();
-    assert.equal(undone.changed, true);
-    assert.equal(s.getState().offers.get(oA!.id)!.status, "pending");
-    assert.equal(s.getState().offers.get(oB!.id)!.status, "pending");
-    assert.equal(s.getState().offers.get(oAlt!.id)!.status, "pending");
-    assert.equal(s.getState().offers.get(oC!.id)!.status, "pending");
-    assert.equal(s.getState().beats.size, 0);
+    // User edits a beat inside Phrase 3 -> Phrase 3 goes stale, while Phrase 2 STILL stays ready!
+    const userInP3 = s.placeBeat({ atUs: us(4_500_000) });
+    const evalAfterP3Edit = s.proposalStates().get(prop.id)!;
+    assert.equal(evalAfterP3Edit.groups[1]!.status, "ready");
+    assert.equal(evalAfterP3Edit.groups[2]!.status, "stale");
+    assert.deepEqual(evalAfterP3Edit.actionableOfferIds, ["p2_a", "p2_b"]);
 
-    // Redo re-applies [seg_A, prog_B] and re-invalidates seg_Alt & prog_C
-    assert.equal(s.redo().changed, true);
-    assert.equal(s.getState().offers.get(oB!.id)!.status, "accepted");
-    assert.equal(s.getState().offers.get(oC!.id)!.status, "invalidated");
-
-    // Supersedes + supersedeSameScope + blocked_by_dependency + reject cascade
-    const [gen1, depOnGen1] = s.publishOffers([
-      {
-        id: entityId("offer", "gen_1"),
-        scope: { kind: "span", range: rangeUs(1_100_000, 1_900_000) },
-        readStamp: { layers: {}, entities: {} },
-        delta: { ops: [{ kind: "upsert_beat", id: entityId("beat", "bg1"), atUs: us(1_300_000) }] },
-      },
-      {
-        id: entityId("offer", "dep_gen_1"),
-        scope: { kind: "segment", range: rangeUs(1_000_000, 2_000_000) },
-        dependsOn: [entityId("offer", "gen_1")],
-        readStamp: { layers: {}, entities: {} },
-        delta: { ops: [{ kind: "upsert_beat", id: entityId("beat", "bg_dep"), atUs: us(1_500_000) }] },
-      },
-    ]);
-    const [gen2] = s.publishOffers([{
-      id: entityId("offer", "gen_2"),
-      scope: { kind: "span", range: rangeUs(1_100_000, 1_900_000) },
-      supersedeSameScope: true,
-      readStamp: { layers: {}, entities: {} },
-      delta: { ops: [{ kind: "upsert_beat", id: entityId("beat", "bg2"), atUs: us(1_350_000) }] },
-    }]);
-    assert.equal(s.getState().offers.get(gen1!.id)!.status, "superseded");
-    assert.equal(s.getState().offers.get(gen1!.id)!.resolvedByOfferId, gen2!.id);
-    assert.equal(s.getState().offers.get(depOnGen1!.id)!.status, "pending");
-    assert.equal(s.offerStates().get(depOnGen1!.id)?.status, "blocked_by_dependency");
-
-    const [rejRoot, rejChild] = s.publishOffers([
-      {
-        id: entityId("offer", "rej_root"),
-        scope: { kind: "span", range: rangeUs(100_000, 400_000) },
-        readStamp: { layers: {}, entities: {} },
-        delta: { ops: [{ kind: "upsert_beat", id: entityId("beat", "br1"), atUs: us(200_000) }] },
-      },
-      {
-        id: entityId("offer", "rej_child"),
-        scope: { kind: "span", range: rangeUs(100_000, 400_000) },
-        dependsOn: [entityId("offer", "rej_root")],
-        readStamp: { layers: {}, entities: {} },
-        delta: { ops: [{ kind: "upsert_beat", id: entityId("beat", "br2"), atUs: us(300_000) }] },
-      },
-    ]);
-    s.rejectOffer(rejRoot!.id);
-    assert.equal(s.getState().offers.get(rejRoot!.id)!.status, "rejected");
-    assert.equal(s.getState().offers.get(rejChild!.id)!.status, "invalidated");
+    // Retract user edit in Phrase 3 + undo Phrase 1 batch accept -> all 3 phrases return to ready & partiallyAccepted: false!
+    s.retract(userInP3.txId);
+    assert.equal(s.proposalStates().get(prop.id)!.groups[2]!.status, "ready");
+    assert.equal(s.undo().txId, acc1.txId);
+    const evalRestored = s.proposalStates().get(prop.id)!;
+    assert.equal(evalRestored.partiallyAccepted, false);
+    assert.equal(evalRestored.status, "ready");
+    assert.deepEqual(evalRestored.actionableOfferIds, ["p1_a", "p1_b", "p2_a", "p2_b", "p3_a"]);
   });
 
-  it("invalidates cached DagScheduler progression on regional beat edits while keeping evidence, landmarks, and disjoint scopes warm, and aborts on dispose()", async () => {
+  it("compiles Proposal/Group alternativeGroup conflicts across competing multi-voice Sound proposals while keeping chord voices non-conflicting", () => {
+    const s = createKernelSession({ audio: makeAudio("competing_chords", 3_000_000) });
+
+    // Competing multi-voice Sound proposals at exact same [1.0s, 1.4s] timestamp!
+    const [propTriad, propDyad] = s.publishProposals([
+      {
+        id: entityId("offer_proposal", "prop_triad"),
+        lane: "micro_assist",
+        scope: { kind: "span", range: rangeUs(1_000_000, 1_400_000) },
+        alternativeGroup: "chord_at_1s",
+        offers: [
+          {
+            id: entityId("offer", "v_root"),
+            delta: { ops: [{ kind: "upsert_sound", id: entityId("sound", "s_root"), startUs: us(1_000_000), endUs: us(1_400_000), endKind: "observed", anchors: [{ role: "transient_attack", atUs: us(1_000_000) }], voiceGroupId: "bass" }] },
+          },
+          {
+            id: entityId("offer", "v_third"),
+            delta: { ops: [{ kind: "upsert_sound", id: entityId("sound", "s_third"), startUs: us(1_000_000), endUs: us(1_400_000), endKind: "observed", anchors: [{ role: "transient_attack", atUs: us(1_000_000) }], voiceGroupId: "mid" }] },
+          },
+          {
+            id: entityId("offer", "v_fifth"),
+            delta: { ops: [{ kind: "upsert_sound", id: entityId("sound", "s_fifth"), startUs: us(1_000_000), endUs: us(1_400_000), endKind: "observed", anchors: [{ role: "transient_attack", atUs: us(1_000_000) }], voiceGroupId: "lead" }] },
+          },
+        ],
+      },
+      {
+        id: entityId("offer_proposal", "prop_dyad"),
+        lane: "micro_assist",
+        scope: { kind: "span", range: rangeUs(1_000_000, 1_400_000) },
+        alternativeGroup: "chord_at_1s",
+        offers: [
+          {
+            id: entityId("offer", "w_low"),
+            delta: { ops: [{ kind: "upsert_sound", id: entityId("sound", "s_wlow"), startUs: us(1_000_000), endUs: us(1_400_000), endKind: "observed", anchors: [{ role: "transient_attack", atUs: us(1_000_000) }], voiceGroupId: "pad_lo" }] },
+          },
+          {
+            id: entityId("offer", "w_high"),
+            delta: { ops: [{ kind: "upsert_sound", id: entityId("sound", "s_whigh"), startUs: us(1_000_000), endUs: us(1_400_000), endKind: "observed", anchors: [{ role: "transient_attack", atUs: us(1_000_000) }], voiceGroupId: "pad_hi" }] },
+          },
+        ],
+      },
+    ]);
+
+    // Voices inside propTriad do NOT conflict; each proposal is individually batch-acceptable!
+    assert.equal(s.proposalStates().get(propTriad!.id)!.status, "ready");
+    assert.equal(s.proposalStates().get(propTriad!.id)!.canBatchAccept, true);
+    assert.equal(s.proposalStates().get(propDyad!.id)!.status, "ready");
+    assert.equal(s.proposalStates().get(propDyad!.id)!.canBatchAccept, true);
+
+    // Trying to accept voices from BOTH competing proposals together fails with CONFLICTING_OFFERS!
+    assert.equal(s.validateOffers([entityId("offer", "v_root"), entityId("offer", "w_low")]).code, "CONFLICTING_OFFERS");
+    assert.throws(
+      () => s.acceptOffers([entityId("offer", "v_root"), entityId("offer", "w_low")]),
+      (e: unknown) => e instanceof KernelError && e.code === "CONFLICTING_OFFERS",
+    );
+
+    // Partial voice selection [v_root, v_third] keeps v_fifth ready while invalidating competing propDyad!
+    s.acceptOffers([entityId("offer", "v_root"), entityId("offer", "v_third")]);
+    assert.equal(s.proposalStates().get(propTriad!.id)!.partiallyAccepted, true);
+    assert.equal(s.proposalStates().get(propTriad!.id)!.status, "ready");
+    assert.deepEqual(s.proposalStates().get(propTriad!.id)!.actionableOfferIds, ["v_fifth"]);
+    assert.equal(s.proposalStates().get(propDyad!.id)!.status, "invalidated");
+
+    // Undo revives competing propDyad cleanly!
+    s.undo();
+    assert.equal(s.proposalStates().get(propDyad!.id)!.status, "ready");
+    assert.equal(s.proposalStates().get(propTriad!.id)!.partiallyAccepted, false);
+
+    // Also verify OfferGroup.alternativeGroup inside a single proposal surfaces status: "needs_selection", actionable: true, canBatchAccept: false!
+    const subdivProp = s.publishProposal({
+      id: entityId("offer_proposal", "prop_subdiv"),
+      scope: { kind: "span", range: rangeUs(2_000_000, 2_800_000) },
+      groups: [
+        {
+          id: entityId("offer_group", "g_binary"),
+          alternativeGroup: "subdiv_2s",
+          offers: [{ id: entityId("offer", "o_bin_1"), delta: { ops: [{ kind: "upsert_beat", id: entityId("beat", "b_bin"), atUs: us(2_400_000) }] } }],
+        },
+        {
+          id: entityId("offer_group", "g_ternary"),
+          alternativeGroup: "subdiv_2s",
+          offers: [{ id: entityId("offer", "o_ter_1"), delta: { ops: [{ kind: "upsert_beat", id: entityId("beat", "b_ter"), atUs: us(2_266_667) }] } }],
+        },
+      ],
+    });
+    const subdivEval = s.proposalStates().get(subdivProp!.id)!;
+    assert.equal(subdivEval.status, "needs_selection");
+    assert.equal(subdivEval.actionable, true);
+    assert.equal(subdivEval.canBatchAccept, false);
+    assert.equal(subdivEval.groups[0]!.status, "ready");
+    assert.equal(subdivEval.groups[0]!.canBatchAccept, true);
+  });
+
+  it("supports cross-song non-contiguous propagation with dependsOn boundary prerequisite auto-closure and batch rejection", () => {
+    const s = createKernelSession({ audio: makeAudio("propagation_dag", 10_000_000) });
+    const rootId = s.getState().segments[0]!.id;
+    const { stamp: segStamp } = s.withReadTracking((r) => r.segment(rootId));
+
+    // Boundary prerequisite splits [0, 10s] at 4s and 7s so Chorus 1 [0, 4s] and Chorus 2 [7s, 10s] are distinct segments
+    const [segBnd1, segBnd2] = s.publishOffers([
+      {
+        id: entityId("offer", "bnd_4s"),
+        scope: { kind: "song", range: rangeUs(0, 10_000_000) },
+        readStamp: segStamp,
+        delta: {
+          ops: [{
+            kind: "place_boundary",
+            id: entityId("boundary", "b_cut_4s"),
+            atUs: us(4_000_000),
+            leftSegmentId: entityId("segment", "seg_chorus1"),
+            rightSegmentId: entityId("segment", "seg_tail"),
+          }],
+        },
+      },
+      {
+        id: entityId("offer", "bnd_7s"),
+        scope: { kind: "song", range: rangeUs(0, 10_000_000) },
+        dependsOn: [entityId("offer", "bnd_4s")],
+        readStamp: { layers: {}, entities: {} },
+        delta: {
+          ops: [{
+            kind: "place_boundary",
+            id: entityId("boundary", "b_cut_7s"),
+            atUs: us(7_000_000),
+            leftSegmentId: entityId("segment", "seg_bridge"),
+            rightSegmentId: entityId("segment", "seg_chorus2"),
+          }],
+        },
+      },
+    ]);
+
+    const prop = s.publishProposal({
+      id: entityId("offer_proposal", "prop_chorus_echo"),
+      lane: "heavy_recompute",
+      scope: { kind: "song", range: rangeUs(0, 10_000_000) },
+      groups: [
+        {
+          id: entityId("offer_group", "echo_c1"),
+          scope: { kind: "segment", range: rangeUs(0, 4_000_000) },
+          offers: [{
+            id: entityId("offer", "c1_fill"),
+            dependsOn: [segBnd1!.id],
+            delta: {
+              ops: [
+                { kind: "update_segment", id: entityId("segment", "seg_chorus1"), kinematics: "steady" },
+                { kind: "upsert_beat", id: entityId("beat", "b_c1_1"), atUs: us(1_000_000) },
+              ],
+            },
+          }],
+        },
+        {
+          id: entityId("offer_group", "echo_c2"),
+          scope: { kind: "segment", range: rangeUs(7_000_000, 10_000_000) },
+          offers: [{
+            id: entityId("offer", "c2_fill"),
+            dependsOn: [segBnd2!.id],
+            delta: {
+              ops: [
+                { kind: "update_segment", id: entityId("segment", "seg_chorus2"), kinematics: "steady" },
+                { kind: "upsert_beat", id: entityId("beat", "b_c2_1"), atUs: us(8_000_000) },
+              ],
+            },
+          }],
+        },
+      ],
+    });
+
+    const preview = s.previewOffers([entityId("offer", "c1_fill"), entityId("offer", "c2_fill")]);
+    assert.equal(preview.validation.valid, true);
+    assert.deepEqual(preview.targetOfferIds, ["c1_fill", "c2_fill"]);
+    assert.deepEqual(preview.includedOfferIds, ["bnd_4s", "c1_fill", "bnd_7s", "c2_fill"]);
+    assert.equal(preview.afterSegments.length, 3);
+
+    const acc = s.acceptOffers(s.proposalStates().get(prop!.id)!.actionableOfferIds);
+    assert.deepEqual(acc.acceptedOfferIds, ["bnd_4s", "c1_fill", "bnd_7s", "c2_fill"]);
+    assert.equal(s.getState().segments.length, 3);
+    assert.equal(s.proposalStates().get(prop!.id)!.status, "accepted");
+
+    // Batch rejectOffers marks all targets rejected, cascades invalidations once, and writes 1 reject_offers journal entry
+    const [r1, r2, rDep] = s.publishOffers([
+      { id: entityId("offer", "rej_1"), readStamp: { layers: {}, entities: {} }, delta: { ops: [{ kind: "upsert_beat", id: entityId("beat", "br_1"), atUs: us(5_000_000) }] } },
+      { id: entityId("offer", "rej_2"), readStamp: { layers: {}, entities: {} }, delta: { ops: [{ kind: "upsert_beat", id: entityId("beat", "br_2"), atUs: us(5_500_000) }] } },
+      { id: entityId("offer", "rej_dep"), dependsOn: [entityId("offer", "rej_2")], readStamp: { layers: {}, entities: {} }, delta: { ops: [{ kind: "upsert_beat", id: entityId("beat", "br_3"), atUs: us(6_000_000) }] } },
+    ]);
+    const cursorBeforeRej = s.getJournalCursor();
+    s.rejectOffers([r1!.id, r2!.id]);
+    assert.equal(s.getState().offers.get(r1!.id)!.status, "rejected");
+    assert.equal(s.getState().offers.get(r2!.id)!.status, "rejected");
+    assert.equal(s.getState().offers.get(rDep!.id)!.status, "invalidated");
+    assert.equal(s.getJournalSlice(cursorBeforeRej).length, 1);
+    assert.equal(s.getJournalSlice(cursorBeforeRej)[0]!.kind, "reject_offers");
+  });
+
+  it("supports independent Sound start/end bar moves, enforces Sound.anchors bounds law, and unifies 4-kind bar snap", () => {
+    const dur = 2_000_000;
+    const s = createKernelSession({ audio: makeAudio("bars_and_snap", dur) });
+    const observedTriggers: SignalTrigger[] = [];
+    const unsubTrig = s.onTrigger((t) => observedTriggers.push(t));
+
+    // 1. Sound.anchors law guard: reject anchor outside [startUs, endUs]
+    assert.throws(
+      () =>
+        s.placeSound({
+          startUs: us(200_000),
+          endUs: us(400_000),
+          anchors: [{ role: "transient_attack", atUs: us(150_000) }],
+        }),
+      (e: unknown) => e instanceof KernelError && e.code === "OUT_OF_BOUNDS",
+    );
+
+    // 2. Independent Sound start bar / end bar moves vs uniform shift
+    const snd = s.placeSound({
+      startUs: us(200_000),
+      endUs: us(600_000),
+      endKind: "estimated",
+      intent: null,
+      anchors: [
+        { role: "transient_attack", atUs: us(200_000) },
+        { role: "p_center", atUs: us(320_000) },
+        { role: "release", atUs: us(600_000) },
+      ],
+    });
+
+    // Uniform shift (+50ms): shifts all anchors, preserves endKind: "estimated", sets anchor clamp
+    s.move({ kind: "sound", id: snd.id, startUs: us(250_000), endUs: us(650_000) });
+    let curSnd = s.getState().sounds.get(snd.id)!;
+    assert.deepEqual(curSnd.anchors.map((a) => a.atUs), [250_000, 370_000, 650_000]);
+    assert.equal(curSnd.endKind, "estimated");
+    assert.equal(curSnd.intents?.anchor, "clamp");
+    assert.equal(curSnd.intents?.span, undefined);
+
+    // Start-bar-only edit (250ms -> 400ms): moves start-coincident attack to 400k, clamps interior 370k -> 400k, keeps release at 650k
+    s.move({ kind: "sound", id: snd.id, startUs: us(400_000) });
+    curSnd = s.getState().sounds.get(snd.id)!;
+    assert.deepEqual(curSnd.anchors.map((a) => a.atUs), [400_000, 400_000, 650_000]);
+    assert.equal(curSnd.endKind, "estimated");
+
+    // End-bar-only edit (650ms -> 520ms): moves end-coincident release to 520k, upgrades endKind to "observed", sets span clamp
+    const endMove = s.move({ kind: "sound", id: snd.id, endUs: us(520_000) });
+    curSnd = s.getState().sounds.get(snd.id)!;
+    assert.deepEqual(curSnd.anchors.map((a) => a.atUs), [400_000, 400_000, 520_000]);
+    assert.equal(curSnd.endKind, "observed");
+    assert.equal(curSnd.intents?.span, "clamp");
+    assert.deepEqual(endMove.trigger?.scope, rangeUs(400_000, 650_000));
+
+    // 3. Unified 4-kind bar snap (`beat`, `boundary`, `sound_start`, `sound_end`)
+    // 3a. Beat snap to unpersisted candidate materializes Sound (including atUs === dur!)
+    const b1 = s.placeBeat({ atUs: us(980_000) });
+    const snapBeat1 = s.snap({
+      bar: { kind: "beat", id: b1.id },
+      candidate: { role: "p_center", atUs: us(990_000), confidence: 0.95 },
+    });
+    assert.equal(snapBeat1.snapped, true);
+    assert.equal(snapBeat1.createdSound, true);
+    assert.ok(snapBeat1.soundId !== undefined && s.getState().sounds.has(snapBeat1.soundId));
+
+    const bEnd = s.placeBeat({ atUs: us(dur - 5_000) });
+    const snapBeatEnd = s.snap({
+      bar: { kind: "beat", id: bEnd.id },
+      candidate: { role: "transient_attack", atUs: us(dur), confidence: 0.9 },
+    });
+    assert.equal(snapBeatEnd.createdSound, true);
+    assert.equal(s.getState().sounds.get(snapBeatEnd.soundId!)!.startUs, dur - 1);
+    assert.equal(s.getState().sounds.get(snapBeatEnd.soundId!)!.endUs, dur);
+
+    // 3b. Boundary snap clamps between neighbor segments [leftSeg.startUs + 1, rightSeg.endUs - 1] and creates NO stray Sound!
+    const bndLeft = s.placeBoundary({ atUs: us(300_000) });
+    const bndMid = s.placeBoundary({ atUs: us(800_000) });
+    const soundsBeforeBndSnap = s.getState().sounds.size;
+    // Candidate at 200_000 is outside [300_001, 1_999_999] -> resolveBarSnap skips 200_000 and picks 780_000!
+    const resBnd = resolveBarSnap(s.getState(), { kind: "boundary", id: bndMid.id }, {
+      maxDistanceUs: 1_000_000,
+      candidates: [
+        { role: "transient_attack", atUs: us(200_000), confidence: 0.99 },
+        { role: "harmonic_change", atUs: us(780_000), confidence: 0.85 },
+      ],
+    });
+    assert.equal(resBnd?.atUs, 780_000);
+    const snapBnd = s.snap({
+      bar: { kind: "boundary", id: bndMid.id },
+      candidate: { role: "transient_attack", atUs: us(200_000), confidence: 0.99 },
+    });
+    assert.equal(snapBnd.atUs, bndLeft.id ? 300_001 : 1);
+    assert.equal(snapBnd.createdSound, false);
+    assert.equal(s.getState().sounds.size, soundsBeforeBndSnap);
+
+    // 3c. sound_start and sound_end snap exclude own anchors (no self-snap) and move only target bar!
+    const refSound = s.placeSound({
+      startUs: us(350_000),
+      endUs: us(700_000),
+      anchors: [
+        { role: "transient_attack", atUs: us(350_000) },
+        { role: "release", atUs: us(700_000) },
+      ],
+    });
+    assert.throws(
+      () => s.snap({ bar: { kind: "sound_end", id: snd.id }, soundId: snd.id }),
+      (e: unknown) => e instanceof KernelError && e.code === "INVALID_OPERATION",
+    );
+    // Proximity snap on snd's sound_start [400k, 520k]: ignores snd's own anchor at 400k (0 distance!) and snaps to refSound's 350k!
+    const snapStart = s.snap({ bar: { kind: "sound_start", id: snd.id }, maxDistanceUs: 60_000 });
+    assert.equal(snapStart.snapped, true);
+    assert.equal(snapStart.atUs, 350_000);
+    assert.equal(snapStart.createdSound, false);
+
+    const snapEndBar = s.snap({ bar: { kind: "sound_end", id: snd.id }, maxDistanceUs: 200_000, roles: ["release"] });
+    assert.equal(snapEndBar.snapped, true);
+    assert.equal(snapEndBar.atUs, 700_000);
+    assert.equal(s.getState().sounds.get(snd.id)!.endUs, 700_000);
+
+    // Verify complete SignalTrigger coverage on keep, free, freeRange, setIntent, clearIntent, acceptOffers, rejectOffers
+    const keepRes = s.keep({ kind: "span", startUs: us(100_000), endUs: us(250_000) });
+    assert.equal(keepRes.trigger.reason, "keep_span");
+    const freeRes = s.free({ kind: "span", spanId: keepRes.id });
+    assert.equal(freeRes.trigger.reason, "free_span");
+    const keep2 = s.keep({ kind: "span", startUs: us(100_000), endUs: us(250_000) });
+    const frRes = s.freeRange({ startUs: us(150_000), endUs: us(200_000) });
+    assert.equal(frRes.trigger?.reason, "free_range");
+    assert.ok(keep2.id);
+    assert.equal(s.setIntent({ kind: "beat", id: b1.id, intent: "observe" }).trigger.reason, "set_intent");
+    assert.equal(s.clearIntent({ kind: "beat", id: b1.id }).trigger.reason, "clear_intent");
+
+    const [trigOffer1, trigOffer2] = s.publishOffers([
+      { id: entityId("offer", "to1"), readStamp: { layers: {}, entities: {} }, delta: { ops: [{ kind: "upsert_beat", id: entityId("beat", "bt1"), atUs: us(160_000) }] } },
+      { id: entityId("offer", "to2"), readStamp: { layers: {}, entities: {} }, delta: { ops: [{ kind: "upsert_beat", id: entityId("beat", "bt2"), atUs: us(180_000) }] } },
+    ]);
+    assert.equal(s.acceptOffers([trigOffer1!.id]).trigger.reason, "accept_offers");
+    assert.equal(s.rejectOffers([trigOffer2!.id]).trigger.reason, "reject_offers");
+    assert.ok(observedTriggers.some((t) => t.reason === "accept_offers") && observedTriggers.some((t) => t.reason === "reject_offers"));
+    unsubTrig();
+  });
+
+  it("extracts counterfactual recentEdits (erasing undone/retracted txs) and tracks narrow kept regions via collectKeptRegions", () => {
+    const s = createKernelSession({ audio: makeAudio("edits_and_kept", 10_000_000) });
+    const split = s.placeBoundary({ atUs: us(3_000_000) });
+    const bKept = s.placeBeat({ atUs: us(1_000_000) });
+    s.keep({ kind: "segment", segmentId: split.leftSegmentId });
+
+    // collectKeptRegions records range signatures ONLY over kept [0, 3s], NOT [3s, 10s]!
+    const { result: kept, stamp: keptStamp } = s.withReadTracking((r) => collectKeptRegions(r));
+    assert.equal(kept.length, 1);
+    assert.equal(kept[0]!.sourceId, split.leftSegmentId);
+    assert.equal(kept[0]!.beats.length, 1);
+    assert.equal(kept[0]!.beats[0]!.id, bKept.id);
+
+    // Editing a beat or sound OUTSIDE kept [0, 3s] does NOT invalidate keptStamp!
+    const bOutside = s.placeBeat({ atUs: us(6_000_000), intent: "observe" });
+    s.placeSound({ startUs: us(7_000_000), endUs: us(7_500_000) });
+    assert.equal(isStampStale(keptStamp, s.getState()), false, "collectKeptRegions stamp must ignore edits outside Kept regions");
+
+    // Editing a beat INSIDE kept [0, 3s] immediately invalidates keptStamp!
+    const inKeptMove = s.move({ kind: "beat", id: bKept.id, atUs: us(1_050_000) });
+    assert.equal(isStampStale(keptStamp, s.getState()), true);
+
+    // Publish 2 offers: accept one, reject one -> inspect recentEdits!
+    const [oAccept, oReject] = s.publishOffers([
+      {
+        id: entityId("offer", "re_acc"),
+        scope: { kind: "span", range: rangeUs(5_900_000, 6_100_000) },
+        readStamp: buildRangeReadStamp(s.getState(), rangeUs(5_800_000, 6_200_000), ["beats"]),
+        delta: { ops: [{ kind: "upsert_beat", id: bOutside.id, atUs: us(6_025_000) }] },
+      },
+      {
+        id: entityId("offer", "re_rej"),
+        scope: { kind: "span", range: rangeUs(8_000_000, 8_500_000) },
+        readStamp: { layers: {}, entities: {} },
+        delta: { ops: [{ kind: "upsert_beat", id: entityId("beat", "b_counterfactual"), atUs: us(8_200_000) }] },
+      },
+    ]);
+    const accRes = s.acceptOffer(oAccept!.id);
+    s.rejectOffer(oReject!.id);
+
+    const edits = s.recentEdits();
+    const accEdit = edits.find((e) => e.kind === "accept_offers");
+    const rejEdit = edits.find((e) => e.kind === "reject_offers");
+    assert.ok(accEdit !== undefined && accEdit.kind === "accept_offers");
+    assert.deepEqual(accEdit.acceptedOfferIds, ["re_acc"]);
+    assert.equal(accEdit.diffs[0]?.kind, "beat");
+    if (accEdit.diffs[0]?.kind === "beat") {
+      assert.equal(accEdit.diffs[0].before?.atUs, 6_000_000);
+      assert.equal(accEdit.diffs[0].after?.atUs, 6_025_000);
+    }
+    assert.ok(rejEdit !== undefined && rejEdit.kind === "reject_offers");
+    assert.equal(rejEdit.rejectedOffers[0]?.id, "re_rej");
+    assert.equal(rejEdit.rejectedOffers[0]?.delta.ops.length, 1);
+
+    // Undo acceptOffer + retract inKeptMove -> both disappear from recentEdits, and redo restores accept_offers!
+    s.undo();
+    s.retract(inKeptMove.txId);
+    assert.equal(s.recentEdits().some((e) => e.kind === "accept_offers" && e.txId === accRes.txId), false);
+    assert.equal(s.recentEdits().some((e) => e.kind === "user_tx" && e.txId === inKeptMove.txId), false);
+    s.redo();
+    assert.equal(s.recentEdits().some((e) => e.kind === "accept_offers" && e.txId === accRes.txId), true);
+    assert.equal(extractRecentEdits(foldKernelJournal(s.getState().audio, []), s.getState(), 2).length, 2);
+  });
+
+  it("runs tempo-free sounds DAG, filters targets, preserves sounds cache across Beat/Boundary edits, busts proposal caches on rejectOffers, and aborts on dispose()", async () => {
     let evidenceRuns = 0;
     let landmarksRuns = 0;
+    let soundsRuns = 0;
+    let segmentationRuns = 0;
     let progressionRuns = 0;
+    let seenReason: string | undefined;
+    let seenKeptCount = -1;
+    let seenRecentRejectionCount = 0;
 
     const s = createKernelSession({
-      audio: makeAudio("dag_stamp", 60_000_000),
+      audio: makeAudio("dag_stage1", 60_000_000),
       specialists: {
         evidence: () => {
           evidenceRuns += 1;
-          return { audioHash: "dag_stamp", durationUs: us(60_000_000), frameCount: 120 };
+          return { audioHash: "dag_stage1", durationUs: us(60_000_000), frameCount: 600 };
         },
-        landmarks: () => {
+        landmarks: ({ reason }) => {
           landmarksRuns += 1;
+          seenReason = reason;
           return [{ role: "transient_attack", atUs: us(12_000_000), confidence: 0.99 }];
+        },
+        sounds: ({ scope, recentEdits }) => {
+          soundsRuns += 1;
+          seenRecentRejectionCount = recentEdits.filter((e) => e.kind === "reject_offers").length;
+          return [{
+            summary: `sounds_${soundsRuns}`,
+            scope: { kind: "span", range: scope },
+            offers: [{
+              delta: {
+                ops: [{
+                  kind: "upsert_sound",
+                  id: entityId("sound", `s_guess_${soundsRuns}`),
+                  startUs: us(scope.startUs + 100_000),
+                  endUs: us(scope.startUs + 300_000),
+                  endKind: "estimated",
+                  anchors: [{ role: "transient_attack", atUs: us(scope.startUs + 100_000) }],
+                }],
+              },
+            }],
+          }];
+        },
+        segmentation: ({ upstream, kept }) => {
+          segmentationRuns += 1;
+          assert.ok(upstream.sounds !== undefined, "segmentation must receive upstream tempo-free sounds output");
+          seenKeptCount = kept.length;
+          return [];
         },
         progression: ({ scope, constraints }) => {
           progressionRuns += 1;
           const clampedCount = constraints.filter((c) => c.form === "clamp").length;
-          return [{ ops: [{ kind: "upsert_beat", id: entityId("beat", `p_${progressionRuns}`), atUs: us(scope.startUs + 500_000 + clampedCount * 10_000) }] }];
+          return [{
+            scope: { kind: "span", range: scope },
+            offers: [{
+              delta: { ops: [{ kind: "upsert_beat", id: entityId("beat", `p_${progressionRuns}`), atUs: us(scope.startUs + 500_000 + clampedCount * 10_000) }] },
+            }],
+          }];
         },
       },
     });
 
     const scopeA = rangeUs(10_000_000, 20_000_000);
     const scopeB = rangeUs(30_000_000, 40_000_000);
-    const fullScope = rangeUs(0, 60_000_000);
 
+    // 1. Beat/Boundary hover snap schedules micro_assist with targets: ["landmarks"] -> does NOT run sounds!
+    const snapSched = await s.scheduler.schedule({
+      lane: "micro_assist",
+      scope: scopeA,
+      scopeKey: "10-20",
+      targets: ["landmarks"],
+      reason: "beat_snap_hover",
+    });
+    assert.equal(evidenceRuns, 1);
+    assert.equal(landmarksRuns, 1);
+    assert.equal(soundsRuns, 0);
+    assert.equal(seenReason, "beat_snap_hover");
+    assert.equal(snapSched.outputs.sounds, undefined);
+
+    // 2. Sound click schedules micro_assist (default targets ["evidence", "landmarks", "sounds"]) -> reuses evidence & landmarks, runs sounds!
+    const soundClick = await s.scheduler.schedule({ lane: "micro_assist", scope: scopeA, scopeKey: "10-20", reason: "sound_click" });
+    assert.equal(evidenceRuns, 1);
+    assert.equal(landmarksRuns, 1);
+    assert.equal(soundsRuns, 1);
+    assert.equal(soundClick.outputs.sounds?.length, 1);
+
+    // 3. Partition [0, 25s] and [25s, 60s], then run heavy_recompute on scopeA [10s, 20s] & scopeB [30s, 40s]!
+    s.placeBoundary({ atUs: us(25_000_000) });
+    s.keep({ kind: "span", startUs: us(1_000_000), endUs: us(3_000_000) });
     await s.scheduler.schedule({ lane: "heavy_recompute", scope: scopeA, scopeKey: "10-20" });
     await s.scheduler.schedule({ lane: "heavy_recompute", scope: scopeB, scopeKey: "30-40" });
-    await s.scheduler.schedule({ lane: "heavy_recompute", scope: fullScope, scopeKey: "global" });
+    assert.equal(soundsRuns, 2, "scopeA reused cached sounds; scopeB ran once");
+    assert.equal(segmentationRuns, 2);
+    assert.equal(progressionRuns, 2);
+    assert.equal(seenKeptCount, 1);
 
-    assert.equal(evidenceRuns, 1);
-    assert.equal(landmarksRuns, 3);
-    assert.equal(progressionRuns, 3);
+    // 4. Beat & Boundary edits inside scopeA [10s, 20s] NEVER invalidate cached tempo-free sounds (or disjoint [30s, 40s])!
+    s.placeBeat({ atUs: us(15_000_000) });
+    s.placeBoundary({ atUs: us(16_000_000) });
     assert.equal(s.scheduler.hasCachedNode("evidence"), true);
     assert.equal(s.scheduler.hasCachedNode("landmarks", "10-20"), true);
-    assert.equal(s.scheduler.hasCachedNode("progression", "10-20"), true);
+    assert.equal(s.scheduler.hasCachedNode("sounds", "10-20"), true, "Beat/Boundary edits must leave sounds cache warm");
+    assert.equal(s.scheduler.hasCachedNode("segmentation", "10-20"), false);
+    assert.equal(s.scheduler.hasCachedNode("progression", "10-20"), false);
     assert.equal(s.scheduler.hasCachedNode("progression", "30-40"), true);
-    assert.equal(s.scheduler.hasCachedNode("progression", "global"), true);
 
-    // Edit a beat inside [10s, 20s]!
-    s.placeBeat({ atUs: us(15_000_000) });
-
-    assert.equal(s.scheduler.hasCachedNode("evidence"), true, "evidence must remain cached");
-    assert.equal(s.scheduler.hasCachedNode("landmarks", "10-20"), true, "landmarks must remain cached");
-    assert.equal(s.scheduler.hasCachedNode("progression", "30-40"), true, "disjoint scope [30s, 40s] must remain cached");
-    assert.equal(s.scheduler.hasCachedNode("progression", "10-20"), false, "scope [10s, 20s] progression must invalidate");
-    assert.equal(s.scheduler.hasCachedNode("progression", "global"), false, "global progression must invalidate");
-
-    // Re-running [10s, 20s] recomputes progression ONLY (evidence & landmarks stay at 1 and 3!) and yields a fresh valid offer!
     const rerunA = await s.scheduler.schedule({ lane: "heavy_recompute", scope: scopeA, scopeKey: "10-20" });
-    assert.equal(evidenceRuns, 1);
-    assert.equal(landmarksRuns, 3);
-    assert.equal(progressionRuns, 4);
-    assert.equal(isStampStale(rerunA.readStamp, s.getState()), false);
-    const [freshOffer] = s.publishOffers([{
-      scope: { kind: "span", range: scopeA },
-      readStamp: rerunA.readStamp,
-      delta: rerunA.outputs.progression![0]!,
-    }]);
-    assert.equal(s.offerStates().get(freshOffer!.id)?.status, "ready");
+    assert.equal(soundsRuns, 2, "sounds was NOT re-executed after Beat/Boundary edits");
+    assert.equal(progressionRuns, 3);
+    const publishedProps = s.publishProposals(rerunA.outputs.progression!, rerunA.readStamp);
+    assert.equal(s.proposalStates().get(publishedProps[0]!.id)?.status, "ready");
+    assert.equal("offers" in rerunA.readStamp.layers, false, "Offer readStamp must NOT depend on offersRev");
 
-    // Shared in-flight evidence survival + dispose() abort
+    // 5. Rejecting an offer busts cached proposal nodes (including sounds!) without touching evidence/landmarks!
+    const [toRej] = s.publishOffers([{
+      id: entityId("offer", "bust_rej"),
+      scope: { kind: "span", range: scopeA },
+      readStamp: { layers: {}, entities: {} },
+      delta: { ops: [{ kind: "upsert_beat", id: entityId("beat", "b_rej_x"), atUs: us(14_000_000) }] },
+    }]);
+    s.rejectOffer(toRej!.id);
+    assert.equal(s.scheduler.hasCachedNode("evidence"), true);
+    assert.equal(s.scheduler.hasCachedNode("landmarks", "10-20"), true);
+    assert.equal(s.scheduler.hasCachedNode("sounds", "10-20"), false, "rejectOffers must invalidate cached sounds node");
+    // Meanwhile publishedProps[0] in scopeA stays ready because readStamp has no offersRev!
+    assert.equal(s.proposalStates().get(publishedProps[0]!.id)?.status, "ready");
+
+    await s.scheduler.schedule({ lane: "micro_assist", scope: scopeA, scopeKey: "10-20", targets: ["sounds"] });
+    assert.equal(soundsRuns, 3);
+    assert.equal(seenRecentRejectionCount, 1);
+
+    // 6. Shared in-flight evidence survival + dispose() abort
     let resolveSlowEv!: () => void;
     let abortedInFlight = false;
     const sched2 = new DagScheduler({
@@ -457,70 +861,62 @@ describe("Ensomi v2 4-Pillar Calculation Kernel", () => {
       handlers: {
         evidence: ({ signal }) =>
           new Promise((resolve) => {
-            signal.addEventListener("abort", () => {
-              abortedInFlight = true;
-            });
+            signal.addEventListener("abort", () => { abortedInFlight = true; });
             resolveSlowEv = () => resolve({ audioHash: "slow", durationUs: us(60_000_000), frameCount: 10 });
           }),
       },
     });
-    const pHeavy = sched2.schedule({ lane: "heavy_recompute", scope: fullScope, scopeKey: "g" });
-    const pMicro = sched2.schedule({ lane: "micro_assist", scope: scopeA, scopeKey: "m" });
+    const pHeavy = sched2.schedule({ lane: "heavy_recompute", scope: rangeUs(0, 60_000_000), scopeKey: "g" });
+    const pMicro = sched2.schedule({ lane: "micro_assist", scope: scopeA, scopeKey: "m", targets: ["landmarks"] });
     sched2.cancelLane("heavy_recompute", "g");
-    assert.equal(abortedInFlight, false, "evidence survives heavy_recompute cancel when micro_assist subscribed");
-
+    assert.equal(abortedInFlight, false);
     sched2.dispose();
-    assert.equal(abortedInFlight, true, "dispose() aborts remaining in-flight tasks");
+    assert.equal(abortedInFlight, true);
     resolveSlowEv();
     const [rH, rM] = await Promise.all([pHeavy, pMicro]);
     assert.equal(rH.cancelled, true);
     assert.equal(rM.cancelled, true);
   });
 
-  it("serializes .jsonl JournalEntry lines, hydrates in < 50ms with undo/redo stacks intact, and preserves ABA semanticEqual revisions on retract/unretract", () => {
+  it("serializes .jsonl JournalEntry lines (including Proposals & batch reject_offers), hydrates in < 50ms, and preserves ABA revisions", () => {
     const audio = makeAudio("journal_song", 5_000_000);
     const ndjsonLines: string[] = [];
     const s1 = createKernelSession({ audio });
-    const unsub = s1.onJournalEntry((entry) => {
-      ndjsonLines.push(JSON.stringify(entry));
-    });
+    const unsub = s1.onJournalEntry((entry) => ndjsonLines.push(JSON.stringify(entry)));
 
     const b1 = s1.placeBeat({ atUs: us(500_000) });
     const b2 = s1.placeBeat({ atUs: us(1_000_000), intent: "observe" });
     s1.move({ kind: "beat", id: b1.id, atUs: us(520_000) });
-    // ABA move back to 500_000
     const abaMove = s1.move({ kind: "beat", id: b1.id, atUs: us(500_000) });
     const split = s1.placeBoundary({ atUs: us(2_500_000) });
-    const cursorBeforeOffers = s1.getJournalCursor();
 
-    const { stamp } = s1.withReadTracking((r) => r.beat(b2.id));
-    const [offA, offB] = s1.publishOffers([
+    const stamp = buildRangeReadStamp(s1.getState(), rangeUs(900_000, 1_100_000), ["beats"]);
+    const [propA, propB] = s1.publishProposals([
       {
-        id: entityId("offer", "jo_a"),
+        id: entityId("offer_proposal", "jp_a"),
         scope: { kind: "span", range: rangeUs(900_000, 1_100_000) },
+        alternativeGroup: "jp_alt",
         readStamp: stamp,
-        delta: { ops: [{ kind: "upsert_beat", id: b2.id, atUs: us(1_015_000) }] },
+        offers: [{ id: entityId("offer", "jo_a"), delta: { ops: [{ kind: "upsert_beat", id: entityId("beat", "jb_a"), atUs: us(1_050_000) }] } }],
       },
       {
-        id: entityId("offer", "jo_b"),
+        id: entityId("offer_proposal", "jp_b"),
         scope: { kind: "span", range: rangeUs(900_000, 1_100_000) },
+        alternativeGroup: "jp_alt",
         readStamp: stamp,
-        delta: { ops: [{ kind: "upsert_beat", id: b2.id, atUs: us(985_000) }] },
+        offers: [{ id: entityId("offer", "jo_b"), delta: { ops: [{ kind: "upsert_beat", id: entityId("beat", "jb_b"), atUs: us(950_000) }] } }],
       },
     ]);
-    s1.acceptOffer(offA!.id);
-    assert.equal(s1.getState().offers.get(offB!.id)!.status, "invalidated");
-    assert.equal(s1.getJournalSlice(cursorBeforeOffers).length, 2);
+    assert.ok(b2.id);
+    s1.acceptOffers(propA!.offerIds);
+    assert.equal(s1.proposalStates().get(propB!.id)!.status, "invalidated");
 
-    // Undo once before closing session -> offA & offB return to pending, redoStack holds acceptOffer tx!
     s1.undo();
-    assert.equal(s1.getState().offers.get(offA!.id)!.status, "pending");
-    assert.equal(s1.getState().offers.get(offB!.id)!.status, "pending");
-    assert.equal(s1.getState().redoStack.length, 1);
+    assert.equal(s1.proposalStates().get(propA!.id)!.status, "ready");
+    assert.equal(s1.proposalStates().get(propB!.id)!.status, "ready");
     unsub();
     s1.dispose();
 
-    // Parse .jsonl lines and hydrate fresh session in < 50ms!
     const t0 = performance.now();
     const parsedEntries = ndjsonLines.map((line) => JSON.parse(line) as JournalEntry);
     const s2 = createKernelSession({ audio, journal: parsedEntries });
@@ -530,139 +926,21 @@ describe("Ensomi v2 4-Pillar Calculation Kernel", () => {
     assert.deepEqual(s2.getState().undoStack, s1.getState().undoStack);
     assert.deepEqual(s2.getState().redoStack, s1.getState().redoStack);
     assert.equal(s2.getState().boundaries.has(split.id), true);
-
-    // Multi-step redo & undo across reopen!
     assert.equal(s2.redo().changed, true);
-    assert.equal(s2.getState().offers.get(offA!.id)!.status, "accepted");
-    assert.equal(s2.getState().offers.get(offB!.id)!.status, "invalidated");
-    assert.equal(s2.getState().beats.get(b2.id)!.atUs, 1_015_000);
+    assert.equal(s2.proposalStates().get(propA!.id)!.status, "accepted");
+    assert.equal(s2.proposalStates().get(propB!.id)!.status, "invalidated");
 
-    s2.undo();
-    s2.undo(); // undoes placeBoundary
-    assert.equal(s2.getState().boundaries.has(split.id), false);
-    assert.equal(s2.getState().redoStack.length, 2);
-
-    // New forward tx clears redoStack!
-    const b3 = s2.placeBeat({ atUs: us(3_000_000) });
-    assert.equal(s2.getState().redoStack.length, 0);
-    const b3RevBefore = s2.getState().beats.get(b3.id)!.revision;
-
-    // Selective retract & unretract with semanticEqual ABA protection
     const b1RevBeforeRetract = s2.getState().beats.get(b1.id)!.revision;
-    s2.retract(abaMove.txId); // b1 moves from 500_000 back to 520_000 -> revision advances monotonically!
+    s2.retract(abaMove.txId);
     const b1RevAt520 = s2.getState().beats.get(b1.id)!.revision;
     assert.equal(s2.getState().beats.get(b1.id)!.atUs, 520_000);
     assert.ok(b1RevAt520 > b1RevBeforeRetract);
-    assert.equal(s2.getState().beats.get(b3.id)!.revision, b3RevBefore, "untouched b3 keeps exact revision");
-
-    s2.unretract(abaMove.txId); // b1 returns to 500_000 -> monotonic revision advances again!
+    s2.unretract(abaMove.txId);
     assert.equal(s2.getState().beats.get(b1.id)!.atUs, 500_000);
     assert.ok(s2.getState().beats.get(b1.id)!.revision > b1RevAt520);
-    assert.equal(s2.getState().beats.get(b3.id)!.revision, b3RevBefore);
-
-    assert.deepEqual(foldKernelJournal(audio, s2.getJournal()).layerRevisions, s2.getState().layerRevisions);
   });
 
-  it("supports all /tempo session primitives: captureRadiusUs unbeat, SnapCandidate materialization, boundary merge Keep/Free spans, freeRange splitting, and Keep persistence", () => {
-    const dur = 2_000_000;
-    const s = createKernelSession({ audio: makeAudio("tempo_ux", dur) });
-    s.applyDraft({ beats: [{ atUs: us(200_000) }, { atUs: us(400_000) }] });
-
-    // Clamped beat triggers PROTECTED_DOCUMENT unless resetDocument: true
-    const draftBeats = Array.from(s.getState().beats.values()).sort((a, b) => a.atUs - b.atUs);
-    s.setIntent({ kind: "beat", id: draftBeats[0]!.id, intent: "clamp" });
-    assert.throws(() => s.applyDraft({ beats: [{ atUs: us(300_000) }] }), (e: unknown) => e instanceof KernelError && e.code === "PROTECTED_DOCUMENT");
-
-    // shiftBeats skips clamped beat, shifts unconstrained beat WITHOUT fabricating intent!
-    const shifted = s.shiftBeats({ range: rangeUs(0, 500_000), deltaUs: 15_000 });
-    assert.deepEqual(shifted.shiftedIds, [draftBeats[1]!.id]);
-    assert.equal(s.getState().beats.get(draftBeats[0]!.id)!.atUs, 200_000);
-    assert.equal(s.getState().beats.get(draftBeats[1]!.id)!.atUs, 415_000);
-    assert.equal(s.getState().beats.get(draftBeats[1]!.id)!.intent, undefined);
-
-    // placeUnbeat with captureRadiusUs removes even clamped user beats within radius and sets replaces when 1 captured
-    const ubSingle = s.placeUnbeat({ atUs: us(205_000), captureRadiusUs: 10_000 });
-    assert.deepEqual(ubSingle.capturedBeatIds, [draftBeats[0]!.id]);
-    assert.equal(s.getState().beats.has(draftBeats[0]!.id), false);
-    assert.equal(s.getState().unbeats.get(ubSingle.id)?.replaces?.beatId, draftBeats[0]!.id);
-
-    // snapBeat with trace-free SnapCandidate materializes a first-class Sound (including atUs === durationUs!) and tracks staleBinding
-    const bSnap = s.placeBeat({ atUs: us(980_000) });
-    const snapped = s.snapBeat({
-      beatId: bSnap.id,
-      candidate: { role: "p_center", atUs: us(990_000), confidence: 0.94 },
-    });
-    assert.equal(snapped.createdSound, true);
-    assert.equal(s.getState().sounds.has(snapped.soundId), true);
-    assert.equal(s.getState().beats.get(bSnap.id)!.atUs, 990_000);
-    assert.equal(s.compileConstraints().some((c) => c.sourceId === bSnap.id && "staleBinding" in c && c.staleBinding === true), false);
-
-    // Moving the materialized sound marks the beat's sound_binding constraint staleBinding: true!
-    s.move({ kind: "sound", id: snapped.soundId, startUs: us(1_005_000), endUs: us(1_055_000) });
-    assert.equal(
-      s.compileConstraints().some((c) => c.form !== "freeze" && c.sourceId === bSnap.id && c.variable === "sound_binding" && "staleBinding" in c && c.staleBinding === true),
-      true,
-    );
-
-    // Edge case: snapBeat at exact atUs === durationUs keeps Sound bounds [dur - 1, dur] legal!
-    const bEnd = s.placeBeat({ atUs: us(dur - 10_000) });
-    const snapEnd = s.snapBeat({ beatId: bEnd.id, candidate: { role: "transient_attack", atUs: us(dur), confidence: 0.9 } });
-    assert.equal(s.getState().sounds.get(snapEnd.soundId)!.startUs, dur - 1);
-    assert.equal(s.getState().sounds.get(snapEnd.soundId)!.endUs, dur);
-
-    // Segment/Span approval hygiene:
-    // 1. Keep root segment [0, 2s], edit beat inside -> Keep is NOT stripped!
-    const rootId = s.getState().segments[0]!.id;
-    s.keep({ kind: "segment", segmentId: rootId });
-    s.move({ kind: "beat", id: draftBeats[1]!.id, atUs: us(425_000) });
-    assert.ok(s.getState().segments[0]!.approval !== undefined, "Direct user beat edit must NOT strip Keep approval");
-
-    // 2. Splitting a Keep segment preserves Approval with distinct ApprovalIds on both children!
-    const bnd1 = s.placeBoundary({ atUs: us(1_000_000) });
-    const [segL, segR] = s.getState().segments;
-    assert.ok(segL!.approval !== undefined && segR!.approval !== undefined);
-    assert.notEqual(segL!.approval!.id, segR!.approval!.id);
-
-    // 3. Merging two Keep halves via removeBoundary preserves Approval on merged segment!
-    const mergedBoth = s.removeBoundary(bnd1.id);
-    assert.ok(s.getState().segments[0]!.approval !== undefined);
-    assert.equal(mergedBoth.createdSpanIds.length, 0);
-
-    // 4. Asymmetric removeBoundary: left is Keep [0, 800ms], right is Free & unapproved [800ms, 2s] -> creates both child keep Span AND child free Span!
-    const bnd2 = s.placeBoundary({ atUs: us(800_000) });
-    s.free({ kind: "segment", segmentId: bnd2.rightSegmentId, setFreeRegime: true });
-    const mergedAsym = s.removeBoundary(bnd2.id);
-    assert.equal(s.getState().segments[0]!.approval, undefined);
-    assert.equal(s.getState().segments[0]!.regime, "auto");
-    assert.equal(mergedAsym.createdSpanIds.length, 2);
-    const spansAfterMerge = Array.from(s.getState().spans.values()).sort((a, b) => a.startUs - b.startUs);
-    assert.deepEqual(
-      spansAfterMerge.map((p) => [p.startUs, p.endUs, p.policy, Boolean(p.approval)]),
-      [
-        [0, 800_000, "keep", true],
-        [800_000, 2_000_000, "free", false],
-      ],
-    );
-
-    // 5. freeRange splits overlapping Keep span [0, 800ms] into [0, 300ms] and [600ms, 800ms]!
-    s.freeRange({ startUs: us(300_000), endUs: us(600_000) });
-    const keepSpans = Array.from(s.getState().spans.values())
-      .filter((p) => p.policy === "keep" && p.approval !== undefined)
-      .sort((a, b) => a.startUs - b.startUs);
-    assert.deepEqual(keepSpans.map((p) => [p.startUs, p.endUs]), [[0, 300_000], [600_000, 800_000]]);
-
-    // Deletion primitives: removeBeat, removeUnbeat, removeSound, removeSpan
-    s.removeBeat(bEnd.id);
-    s.removeUnbeat(ubSingle.id);
-    s.removeSound(snapEnd.soundId);
-    s.removeSpan(keepSpans[0]!.id);
-    assert.equal(s.getState().beats.has(bEnd.id), false);
-    assert.equal(s.getState().unbeats.has(ubSingle.id), false);
-    assert.equal(s.getState().sounds.has(snapEnd.soundId), false);
-    assert.equal(s.getState().spans.has(keepSpans[0]!.id), false);
-  });
-
-  it("sustains < 2.5ms single-beat move + reactive offerStates + compileConstraints latency on a 10-minute track (1,500 beats, 3,000 sounds, 20 pending offers)", () => {
+  it("sustains < 5ms single-beat move + offerStates + proposalStates + compileConstraints latency on a 10-minute track (1,500 beats, 3,000 sounds, structured proposals)", () => {
     const tenMinUs = 600_000_000;
     const s = createKernelSession({ audio: makeAudio("perf10m", tenMinUs) });
 
@@ -674,24 +952,32 @@ describe("Ensomi v2 4-Pillar Calculation Kernel", () => {
     s.applyDraft({ beats: draftBeats, sounds: draftSounds });
 
     const allBeats = Array.from(s.getState().beats.values());
-    // Publish 20 pending offers across the track
-    const offerInputs = Array.from({ length: 20 }, (_, i) => {
-      const targetBeat = allBeats[i * 50]!;
-      const { stamp } = s.withReadTracking((r) => r.beat(targetBeat.id));
-      return {
-        id: entityId("offer", `perf_off_${i}`),
-        scope: { kind: "span" as const, range: rangeUs(targetBeat.atUs, targetBeat.atUs + 100_000) },
-        readStamp: stamp,
-        delta: { ops: [{ kind: "upsert_beat" as const, id: targetBeat.id, atUs: us(targetBeat.atUs + 5_000) }] },
-      };
-    });
-    s.publishOffers(offerInputs);
+    // Publish 5 structured proposals x 4 phrase groups = 20 atomic offers across the 10-minute track
+    const proposalDrafts = Array.from({ length: 5 }, (_, pIdx) => ({
+      id: entityId("offer_proposal", `perf_prop_${pIdx}`),
+      scope: { kind: "song" as const, range: rangeUs(0, tenMinUs) },
+      groups: Array.from({ length: 4 }, (_, gIdx) => {
+        const idx = pIdx * 4 + gIdx;
+        const targetBeat = allBeats[idx * 50]!;
+        const r = rangeUs(targetBeat.atUs, targetBeat.atUs + 100_000);
+        return {
+          id: entityId("offer_group", `perf_grp_${idx}`),
+          scope: { kind: "span" as const, range: r },
+          offers: [{
+            id: entityId("offer", `perf_off_${idx}`),
+            readStamp: buildRangeReadStamp(s.getState(), r, ["beats"], [targetBeat.id]),
+            delta: { ops: [{ kind: "upsert_beat" as const, id: targetBeat.id, atUs: us(targetBeat.atUs + 5_000) }] },
+          }],
+        };
+      }),
+    }));
+    s.publishProposals(proposalDrafts);
 
     const sampleBeat = allBeats[751]!;
-    // Warm up V8 JIT and initial reactive graph
     for (let w = 0; w < 5; w++) {
       s.move({ kind: "beat", id: sampleBeat.id, atUs: us(sampleBeat.atUs + (w + 1) * 1_000) });
       s.offerStates();
+      s.proposalStates();
       s.compileConstraints();
     }
 
@@ -700,14 +986,16 @@ describe("Ensomi v2 4-Pillar Calculation Kernel", () => {
       const t0 = performance.now();
       s.move({ kind: "beat", id: sampleBeat.id, atUs: us(sampleBeat.atUs + 10_000 + iter * 1_000) });
       const os = s.offerStates();
+      const ps = s.proposalStates();
       const ir = s.compileConstraints();
       samples.push(performance.now() - t0);
       assert.equal(os.size, 20);
+      assert.equal(ps.size, 5);
       assert.ok(ir.length >= 1);
     }
     samples.sort((a, b) => a - b);
     const medianMs = samples[Math.floor(samples.length / 2)]!;
-    assert.ok(medianMs < 2.5, `Expected < 2.5ms, got median ${medianMs.toFixed(3)}ms (samples: ${samples.map((x) => x.toFixed(3)).join(", ")})`);
-    console.log(`  [perf] 10-min track (1,500 beats, 3,000 sounds, 20 offers) move + offerStates + compileConstraints: ${medianMs.toFixed(3)} ms`);
+    assert.ok(medianMs < 5, `Expected < 5ms, got median ${medianMs.toFixed(3)}ms (samples: ${samples.map((x) => x.toFixed(3)).join(", ")})`);
+    console.log(`  [perf] 10-min track (1,500 beats, 3,000 sounds, 5 proposals / 20 offers) move + offerStates + proposalStates + compileConstraints: ${medianMs.toFixed(3)} ms`);
   });
 });

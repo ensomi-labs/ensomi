@@ -1,46 +1,117 @@
-import { compileConstraintsInRange } from "../signals/constraints.ts";
+import { collectKeptRegions, compileConstraintsInRange } from "../signals/constraints.ts";
 import { type TrackedReader, isStampStale } from "../signals/store.ts";
 import type {
-  ConstraintIR, KernelState, LayerName, OfferScope, RangeReadEntry, RangeUs, ReadStamp,
-  Revision, SignalLane, SnapRole, Sound, SoundAnchor, StateDelta, Us,
+  ConstraintIR, KeptRegion, KernelState, LayerName, ProposalDraft, RangeReadEntry, RangeUs,
+  ReadStamp, RecentEdit, Revision, SignalLane, SnapRole, SoundId, Us,
 } from "../types/index.ts";
+import { createInitialKernelState, extractRecentEdits } from "./engine.ts";
 
 export type DagNodeId = "evidence" | "landmarks" | "sounds" | "segmentation" | "progression" | "propagation";
-export interface SnapCandidate { readonly role: SnapRole; readonly atUs: Us; readonly confidence: number }
-export interface EvidenceOutput { readonly audioHash: string; readonly durationUs: Us; readonly frameCount: number }
-export interface SpecialistNodeOutputs {
-  readonly evidence: EvidenceOutput; readonly landmarks: readonly SnapCandidate[]; readonly sounds: readonly Sound[];
-  readonly segmentation: readonly StateDelta[]; readonly progression: readonly StateDelta[]; readonly propagation: readonly StateDelta[];
-}
-export interface NodeExecutionContext<N extends DagNodeId> {
-  readonly nodeId: N; readonly lane: SignalLane; readonly scope: RangeUs; readonly audioHash: string;
-  readonly signal: AbortSignal; readonly reader: TrackedReader; readonly constraints: readonly ConstraintIR[];
-  readonly upstream: Partial<SpecialistNodeOutputs>;
-}
-export type SpecialistHandler<N extends DagNodeId> = (ctx: NodeExecutionContext<N>) => Promise<SpecialistNodeOutputs[N]> | SpecialistNodeOutputs[N];
-export type SpecialistRegistry = { readonly [N in DagNodeId]?: SpecialistHandler<N> };
-export interface OfferDraft { readonly scope?: OfferScope; readonly alternativeGroup?: string; readonly delta: StateDelta; readonly summary?: string }
-export interface LaneRunResult {
-  readonly lane: SignalLane; readonly scopeKey: string; readonly generation: number;
-  readonly cancelled: boolean; readonly fencedOff: boolean; readonly outputs: Partial<SpecialistNodeOutputs>; readonly readStamp: ReadStamp;
+
+export interface SnapCandidate {
+  readonly role: SnapRole;
+  readonly atUs: Us;
+  readonly confidence: number;
+  readonly soundId?: SoundId;
+  readonly spanEndUs?: Us;
 }
 
-interface ActiveLaneRun { readonly id: number; readonly lane: SignalLane; readonly scopeKey: string; readonly generation: number; readonly controller: AbortController }
+export interface EvidenceOutput { readonly audioHash: string; readonly durationUs: Us; readonly frameCount: number }
+
+export interface SpecialistNodeOutputs {
+  readonly evidence: EvidenceOutput;
+  readonly landmarks: readonly SnapCandidate[];
+  readonly sounds: readonly ProposalDraft[];
+  readonly segmentation: readonly ProposalDraft[];
+  readonly progression: readonly ProposalDraft[];
+  readonly propagation: readonly ProposalDraft[];
+}
+
+export interface NodeExecutionContext<N extends DagNodeId> {
+  readonly nodeId: N;
+  readonly lane: SignalLane;
+  readonly scope: RangeUs;
+  readonly reason?: string;
+  readonly audioHash: string;
+  readonly signal: AbortSignal;
+  readonly reader: TrackedReader;
+  readonly constraints: readonly ConstraintIR[];
+  readonly kept: readonly KeptRegion[];
+  readonly recentEdits: readonly RecentEdit[];
+  readonly upstream: Partial<SpecialistNodeOutputs>;
+}
+
+export type SpecialistHandler<N extends DagNodeId> = (ctx: NodeExecutionContext<N>) => Promise<SpecialistNodeOutputs[N]> | SpecialistNodeOutputs[N];
+export type SpecialistRegistry = { readonly [N in DagNodeId]?: SpecialistHandler<N> };
+
+export interface ScheduleRequest {
+  readonly lane: SignalLane;
+  readonly scope: RangeUs;
+  readonly scopeKey?: string;
+  readonly targets?: readonly DagNodeId[];
+  readonly reason?: string;
+  readonly withReadTracking?: <T>(fn: (reader: TrackedReader) => T) => { result: T; stamp: ReadStamp };
+}
+
+export interface LaneRunResult {
+  readonly lane: SignalLane;
+  readonly scopeKey: string;
+  readonly generation: number;
+  readonly cancelled: boolean;
+  readonly fencedOff: boolean;
+  readonly outputs: Partial<SpecialistNodeOutputs>;
+  readonly readStamp: ReadStamp;
+}
+
+interface ActiveLaneRun {
+  readonly id: number;
+  readonly lane: SignalLane;
+  readonly scopeKey: string;
+  readonly generation: number;
+  readonly reason?: string;
+  readonly controller: AbortController;
+}
+
 interface SharedInFlightTask<N extends DagNodeId = DagNodeId> {
-  readonly nodeId: N; readonly cacheKey: string; readonly controller: AbortController;
-  readonly subscribers: Set<number>; readonly stamp: ReadStamp; readonly promise: Promise<SpecialistNodeOutputs[N]>;
+  readonly nodeId: N;
+  readonly cacheKey: string;
+  readonly controller: AbortController;
+  readonly subscribers: Set<number>;
+  readonly stamp: ReadStamp;
+  readonly rejectionsCount: number;
+  readonly promise: Promise<SpecialistNodeOutputs[N]>;
 }
 
 const NODE_DEPS: Record<DagNodeId, readonly DagNodeId[]> = {
-  evidence: [], landmarks: ["evidence"], sounds: ["evidence"], segmentation: ["evidence"],
-  progression: ["evidence", "landmarks", "sounds", "segmentation"], propagation: ["evidence", "sounds", "progression"],
+  evidence: [],
+  landmarks: ["evidence"],
+  sounds: ["evidence"],
+  segmentation: ["evidence", "sounds"],
+  progression: ["evidence", "landmarks", "sounds", "segmentation"],
+  propagation: ["evidence", "sounds", "progression"],
 };
+
 const LANE_TARGETS: Record<SignalLane, readonly DagNodeId[]> = {
-  song_open: ["evidence", "sounds", "segmentation", "progression"], micro_assist: ["evidence", "landmarks"],
+  song_open: ["evidence", "sounds", "segmentation", "progression"],
+  micro_assist: ["evidence", "landmarks", "sounds"],
   heavy_recompute: ["evidence", "landmarks", "sounds", "segmentation", "progression", "propagation"],
 };
-const STATE_DEPENDENT_NODES: ReadonlySet<DagNodeId> = new Set(["segmentation", "progression", "propagation"]);
+
+const CONSTRAINT_DEPENDENT_NODES: ReadonlySet<DagNodeId> = new Set(["segmentation", "progression", "propagation"]);
+const PROPOSAL_NODES: ReadonlySet<DagNodeId> = new Set(["sounds", "segmentation", "progression", "propagation"]);
 const abortError = (): Error => Object.assign(new Error("DAG task aborted"), { name: "AbortError" });
+
+function resolveScheduledNodes(lane: SignalLane, targets?: readonly DagNodeId[]): readonly DagNodeId[] {
+  if (targets === undefined) return LANE_TARGETS[lane];
+  const closed = new Set<DagNodeId>();
+  const visit = (n: DagNodeId): void => {
+    if (closed.has(n)) return;
+    for (const dep of NODE_DEPS[n]) visit(dep);
+    closed.add(n);
+  };
+  for (const t of targets) visit(t);
+  return Array.from(closed);
+}
 
 function mergeReadStamp(layers: Partial<Record<LayerName, Revision>>, entities: Record<string, Revision>, ranges: RangeReadEntry[], seenRanges: Set<string>, src: ReadStamp): void {
   for (const [k, v] of Object.entries(src.layers)) if (v !== undefined) layers[k as LayerName] = v;
@@ -59,20 +130,25 @@ export class DagScheduler {
   private readonly laneGeneration = new Map<string, number>();
   private readonly activeRuns = new Map<string, ActiveLaneRun>();
   private readonly inFlightTasks = new Map<string, SharedInFlightTask>();
-  private readonly cache = new Map<string, { value: unknown; stamp: ReadStamp }>();
+  private readonly cache = new Map<string, { value: unknown; stamp: ReadStamp; rejectionsCount: number }>();
   private readonly handlers: SpecialistRegistry;
   private readonly getCurrentState?: () => KernelState;
+  private readonly getRecentEdits?: () => readonly RecentEdit[];
   private readonly defaultWithReadTracking?: <T>(fn: (reader: TrackedReader) => T) => { result: T; stamp: ReadStamp };
   private readonly onPublish?: (lane: SignalLane, generation: number, outputs: Partial<SpecialistNodeOutputs>, stamp: ReadStamp) => void;
 
   constructor(options?: {
-    readonly audioHash?: string; readonly handlers?: SpecialistRegistry; readonly getCurrentState?: () => KernelState;
+    readonly audioHash?: string;
+    readonly handlers?: SpecialistRegistry;
+    readonly getCurrentState?: () => KernelState;
+    readonly getRecentEdits?: () => readonly RecentEdit[];
     readonly withReadTracking?: <T>(fn: (reader: TrackedReader) => T) => { result: T; stamp: ReadStamp };
     readonly onPublish?: (lane: SignalLane, generation: number, outputs: Partial<SpecialistNodeOutputs>, stamp: ReadStamp) => void;
   }) {
     this.audioHash = options?.audioHash ?? "";
     this.handlers = options?.handlers ?? {};
     if (options?.getCurrentState !== undefined) this.getCurrentState = options.getCurrentState;
+    if (options?.getRecentEdits !== undefined) this.getRecentEdits = options.getRecentEdits;
     if (options?.withReadTracking !== undefined) this.defaultWithReadTracking = options.withReadTracking;
     if (options?.onPublish !== undefined) this.onPublish = options.onPublish;
   }
@@ -83,10 +159,17 @@ export class DagScheduler {
   getGeneration(lane: SignalLane, scopeKey = "global"): number { return this.laneGeneration.get(`${lane}:${scopeKey}`) ?? 0; }
   private makeCacheKey(nodeId: DagNodeId, scopeKey: string): string { return nodeId === "evidence" ? "evidence" : `${nodeId}:${scopeKey}`; }
 
+  private isEntryFresh(nodeId: DagNodeId, stamp: ReadStamp, rejectionsCount: number): boolean {
+    if (nodeId === "evidence" || this.getCurrentState === undefined) return true;
+    const state = this.getCurrentState();
+    if (PROPOSAL_NODES.has(nodeId) && state.suppressedRejections.length !== rejectionsCount) return false;
+    return !isStampStale(stamp, state);
+  }
+
   hasCachedNode(nodeId: DagNodeId, scopeKey = "default"): boolean {
     if (this.disposed) return false;
     const cached = this.cache.get(this.makeCacheKey(nodeId, scopeKey));
-    return cached !== undefined && (nodeId === "evidence" || this.getCurrentState === undefined || !isStampStale(cached.stamp, this.getCurrentState()));
+    return cached !== undefined && this.isEntryFresh(nodeId, cached.stamp, cached.rejectionsCount);
   }
 
   dispose(): void {
@@ -116,7 +199,7 @@ export class DagScheduler {
     return true;
   }
 
-  async schedule(params: { readonly lane: SignalLane; readonly scope: RangeUs; readonly scopeKey?: string; readonly withReadTracking?: <T>(fn: (reader: TrackedReader) => T) => { result: T; stamp: ReadStamp } }): Promise<LaneRunResult> {
+  async schedule(params: ScheduleRequest): Promise<LaneRunResult> {
     const scopeKey = params.scopeKey ?? `${params.scope.startUs}-${params.scope.endUs}`;
     if (this.disposed) return { lane: params.lane, scopeKey, generation: this.getGeneration(params.lane, scopeKey), cancelled: true, fencedOff: false, outputs: {}, readStamp: { layers: {}, entities: {} } };
     const withReadTracking = params.withReadTracking ?? this.defaultWithReadTracking;
@@ -125,13 +208,21 @@ export class DagScheduler {
     const laneKey = `${params.lane}:${scopeKey}`;
     this.cancelLane(params.lane, scopeKey);
     const generation = this.laneGeneration.get(laneKey) ?? 1;
-    const run: ActiveLaneRun = { id: this.nextRunId++, lane: params.lane, scopeKey, generation, controller: new AbortController() };
+    const run: ActiveLaneRun = {
+      id: this.nextRunId++,
+      lane: params.lane,
+      scopeKey,
+      generation,
+      controller: new AbortController(),
+      ...(params.reason !== undefined ? { reason: params.reason } : {}),
+    };
     this.activeRuns.set(laneKey, run);
 
     const [mergedLayers, mergedEntities, mergedRanges, seenRanges] = [{} as Partial<Record<LayerName, Revision>>, {} as Record<string, Revision>, [] as RangeReadEntry[], new Set<string>()];
     const outputs: Partial<Record<DagNodeId, unknown>> = {};
     const nodePromises = new Map<DagNodeId, Promise<unknown>>();
-    const allowed = new Set<DagNodeId>(LANE_TARGETS[params.lane]);
+    const targetList = resolveScheduledNodes(params.lane, params.targets);
+    const allowed = new Set<DagNodeId>(targetList);
 
     const resolveDagNode = (nodeId: DagNodeId): Promise<unknown> => {
       const existing = nodePromises.get(nodeId);
@@ -149,7 +240,7 @@ export class DagScheduler {
     };
 
     try {
-      await Promise.all(LANE_TARGETS[params.lane].map((n) => resolveDagNode(n)));
+      await Promise.all(targetList.map((n) => resolveDagNode(n)));
       const stamp: ReadStamp = { layers: mergedLayers, entities: mergedEntities, ...(mergedRanges.length > 0 ? { ranges: mergedRanges } : {}) };
       if (!this.tryFenceCompletion(params.lane, scopeKey, generation)) return { lane: params.lane, scopeKey, generation, cancelled: false, fencedOff: true, outputs: {}, readStamp: stamp };
       this.activeRuns.delete(laneKey);
@@ -167,6 +258,13 @@ export class DagScheduler {
     for (const [key, task] of this.inFlightTasks) if (task.subscribers.delete(runId) && task.subscribers.size === 0) { this.inFlightTasks.delete(key); task.controller.abort(); }
   }
 
+  private readRecentEdits(): readonly RecentEdit[] {
+    if (this.getRecentEdits !== undefined) return this.getRecentEdits();
+    if (this.getCurrentState === undefined) return [];
+    const st = this.getCurrentState();
+    return extractRecentEdits(createInitialKernelState(st.audio), st);
+  }
+
   private async acquireNode<N extends DagNodeId>(
     nodeId: N, run: ActiveLaneRun, scope: RangeUs, scopeKey: string,
     withReadTracking: <T>(fn: (r: TrackedReader) => T) => { result: T; stamp: ReadStamp },
@@ -176,7 +274,7 @@ export class DagScheduler {
     const cacheKey = this.makeCacheKey(nodeId, scopeKey);
     const cached = this.cache.get(cacheKey);
     if (cached !== undefined) {
-      if (nodeId === "evidence" || this.getCurrentState === undefined || !isStampStale(cached.stamp, this.getCurrentState())) {
+      if (this.isEntryFresh(nodeId, cached.stamp, cached.rejectionsCount)) {
         mergeReadStamp(mergedLayers, mergedEntities, mergedRanges, seenRanges, cached.stamp);
         return cached.value as SpecialistNodeOutputs[N];
       }
@@ -184,16 +282,24 @@ export class DagScheduler {
     }
 
     let shared = this.inFlightTasks.get(cacheKey) as SharedInFlightTask<N> | undefined;
-    if (shared !== undefined && nodeId !== "evidence" && this.getCurrentState !== undefined && isStampStale(shared.stamp, this.getCurrentState())) shared = undefined;
+    if (shared !== undefined && !this.isEntryFresh(nodeId, shared.stamp, shared.rejectionsCount)) shared = undefined;
     if (shared === undefined) {
       const taskController = new AbortController();
       const subscribers = new Set<number>([run.id]);
+      const rejectionsCount = this.getCurrentState !== undefined ? this.getCurrentState().suppressedRejections.length : 0;
       const tracked = withReadTracking((reader) => {
         const handler = this.handlers[nodeId] as SpecialistHandler<N> | undefined;
-        let compiled: readonly ConstraintIR[] | undefined = STATE_DEPENDENT_NODES.has(nodeId) ? compileConstraintsInRange(reader, scope) : undefined;
+        if (nodeId === "sounds") reader.soundsInRange(scope);
+        let compiled: readonly ConstraintIR[] | undefined = CONSTRAINT_DEPENDENT_NODES.has(nodeId) ? compileConstraintsInRange(reader, scope) : undefined;
+        let keptCache: readonly KeptRegion[] | undefined;
+        let editsCache: readonly RecentEdit[] | undefined;
+        const readEdits = () => this.readRecentEdits();
         const ctx: NodeExecutionContext<N> = {
           nodeId, lane: run.lane, scope, audioHash: this.audioHash, signal: taskController.signal, reader,
+          ...(run.reason !== undefined ? { reason: run.reason } : {}),
           get constraints(): readonly ConstraintIR[] { return (compiled ??= compileConstraintsInRange(reader, scope)); },
+          get kept(): readonly KeptRegion[] { return (keptCache ??= collectKeptRegions(reader)); },
+          get recentEdits(): readonly RecentEdit[] { return (editsCache ??= readEdits()); },
           upstream,
         };
         return handler !== undefined ? handler(ctx) : this.defaultOutput(ctx);
@@ -203,14 +309,14 @@ export class DagScheduler {
         try {
           const resolved = await tracked.result;
           if (this.disposed || taskController.signal.aborted) throw abortError();
-          this.cache.set(cacheKey, { value: resolved, stamp: tracked.stamp });
+          this.cache.set(cacheKey, { value: resolved, stamp: tracked.stamp, rejectionsCount });
           return resolved;
         } finally {
           if (this.inFlightTasks.get(cacheKey) === taskRef) this.inFlightTasks.delete(cacheKey);
         }
       })();
       void promise.catch(() => {});
-      taskRef = { nodeId, cacheKey, controller: taskController, subscribers, stamp: tracked.stamp, promise };
+      taskRef = { nodeId, cacheKey, controller: taskController, subscribers, stamp: tracked.stamp, rejectionsCount, promise };
       shared = taskRef;
       this.inFlightTasks.set(cacheKey, shared);
     } else shared.subscribers.add(run.id);
@@ -229,8 +335,10 @@ export class DagScheduler {
   private defaultOutput<N extends DagNodeId>(ctx: NodeExecutionContext<N>): SpecialistNodeOutputs[N] {
     if (ctx.nodeId === "evidence") return { audioHash: ctx.audioHash, durationUs: ctx.reader.audio().durationUs, frameCount: 1 } as unknown as SpecialistNodeOutputs[N];
     if (ctx.nodeId === "landmarks") {
-      const anchors: SoundAnchor[] = ctx.reader.soundsInRange(ctx.scope).flatMap((s) => s.anchors);
-      return anchors.map((a) => ({ role: a.role, atUs: a.atUs, confidence: a.confidence ?? 1 })) as unknown as SpecialistNodeOutputs[N];
+      const candidates: SnapCandidate[] = ctx.reader.soundsInRange(ctx.scope).flatMap((s) =>
+        s.anchors.map((a) => ({ role: a.role, atUs: a.atUs, confidence: a.confidence ?? 1, soundId: s.id, spanEndUs: s.endUs })),
+      );
+      return candidates as unknown as SpecialistNodeOutputs[N];
     }
     return [] as unknown as SpecialistNodeOutputs[N];
   }

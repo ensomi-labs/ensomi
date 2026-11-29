@@ -2,8 +2,8 @@ import { computed, effect, effectScope, endBatch, signal, startBatch } from "ali
 import {
   type AudioBinding, type Beat, type BeatId, type Boundary, type BoundaryId, type DeltaOp,
   type KernelState, type LayerName, type LayerRevisions, type Offer, type OfferId,
-  type RangeReadEntry, type RangeReadKind, type RangeUs, type ReadStamp, type RejectedSuppression,
-  type Revision, type Segment, type SegmentId, type Sound, type SoundClass, type SoundClassId,
+  type OfferProposal, type OfferProposalId, type RangeReadEntry, type RangeReadKind, type RangeUs,
+  type ReadStamp, type RejectedSuppression, type Revision, type Segment, type SegmentId, type Sound,
   type SoundId, type Span, type SpanId, type TraceTransaction, type TxId, type Unbeat, type UnbeatId, revision,
 } from "../types/index.ts";
 
@@ -24,9 +24,8 @@ export const findSegment = (state: KernelState, id: SegmentId): Segment | undefi
 
 export const getEntityRevision = (state: KernelState, id: string): Revision =>
   state.beats.get(id as BeatId)?.revision ?? state.unbeats.get(id as UnbeatId)?.revision ??
-  state.sounds.get(id as SoundId)?.revision ?? state.soundClasses.get(id as SoundClassId)?.revision ??
-  state.boundaries.get(id as BoundaryId)?.revision ?? findSegment(state, id as SegmentId)?.revision ??
-  state.spans.get(id as SpanId)?.revision ?? revision(0);
+  state.sounds.get(id as SoundId)?.revision ?? state.boundaries.get(id as BoundaryId)?.revision ??
+  findSegment(state, id as SegmentId)?.revision ?? state.spans.get(id as SpanId)?.revision ?? revision(0);
 
 const intervalHits = (startUs: number, endUs: number, r: RangeUs): boolean =>
   r.startUs === r.endUs ? startUs <= r.endUs && endUs >= r.startUs : startUs < r.endUs && endUs > r.startUs;
@@ -40,6 +39,28 @@ export function computeRangeSignature(state: KernelState, kind: RangeReadKind, r
   return Array.from(state.spans.values()).filter((p) => intervalHits(p.startUs, p.endUs, r)).map((p) => `${p.id}:${p.revision}`).sort().join(",");
 }
 
+export function buildRangeReadStamp(
+  state: KernelState,
+  range: RangeUs,
+  kinds: readonly RangeReadKind[],
+  entityIds?: readonly string[],
+): ReadStamp {
+  const entities: Record<string, Revision> = {};
+  for (const id of entityIds ?? []) entities[id] = getEntityRevision(state, id);
+  const seenKinds = new Set<RangeReadKind>();
+  const ranges: RangeReadEntry[] = [];
+  for (const kind of kinds) {
+    if (seenKinds.has(kind)) continue;
+    seenKinds.add(kind);
+    ranges.push({
+      kind,
+      range: { startUs: range.startUs, endUs: range.endUs },
+      signature: computeRangeSignature(state, kind, range),
+    });
+  }
+  return { layers: {}, entities, ...(ranges.length > 0 ? { ranges } : {}) };
+}
+
 export function isStampStale(stamp: ReadStamp, state: KernelState): boolean {
   for (const layer of ALL_LAYERS) if (stamp.layers[layer] !== undefined && state.layerRevisions[layer] !== stamp.layers[layer]) return true;
   for (const [id, expectedRev] of Object.entries(stamp.entities)) if (getEntityRevision(state, id) !== expectedRev) return true;
@@ -51,8 +72,8 @@ function deepEqual(a: unknown, b: unknown): boolean {
   if (Object.is(a, b)) return true;
   if (typeof a !== "object" || a === null || typeof b !== "object" || b === null) return false;
   if (Array.isArray(a) || Array.isArray(b)) return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => deepEqual(v, b[i]));
-  const [ka, kb] = [Object.keys(a as Record<string, unknown>), Object.keys(b as Record<string, unknown>)];
-  return ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && deepEqual((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k]));
+  const [ka, kb] = [Object.keys(a), Object.keys(b)];
+  return ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && deepEqual(Reflect.get(a, k), Reflect.get(b, k)));
 }
 
 export const sameDeltaOps = (a: readonly DeltaOp[], b: readonly DeltaOp[]): boolean => deepEqual(a, b);
@@ -79,9 +100,9 @@ export interface TrackedReader {
 
 export class ReactiveKernelStore {
   private currentState: KernelState;
-  readonly beatsSig; readonly unbeatsSig; readonly soundsSig; readonly soundClassesSig;
+  readonly beatsSig; readonly unbeatsSig; readonly soundsSig;
   readonly boundariesSig; readonly segmentsSig; readonly spansSig; readonly offersSig;
-  readonly rejectionsSig; readonly traceSig; readonly retractedSig; readonly orphanedSig;
+  readonly proposalsSig; readonly rejectionsSig; readonly traceSig; readonly retractedSig; readonly orphanedSig;
   readonly undoStackSig; readonly redoStackSig; readonly soundsRevSig; readonly segmentationRevSig;
   readonly pulseRevSig; readonly offersRevSig;
   private readonly entityRevSigs = new Map<string, ReturnType<typeof signal<Revision>>>();
@@ -91,11 +112,11 @@ export class ReactiveKernelStore {
     this.beatsSig = signal<ReadonlyMap<BeatId, Beat>>(initial.beats);
     this.unbeatsSig = signal<ReadonlyMap<UnbeatId, Unbeat>>(initial.unbeats);
     this.soundsSig = signal<ReadonlyMap<SoundId, Sound>>(initial.sounds);
-    this.soundClassesSig = signal<ReadonlyMap<SoundClassId, SoundClass>>(initial.soundClasses);
     this.boundariesSig = signal<ReadonlyMap<BoundaryId, Boundary>>(initial.boundaries);
     this.segmentsSig = signal<readonly Segment[]>(initial.segments);
     this.spansSig = signal<ReadonlyMap<SpanId, Span>>(initial.spans);
     this.offersSig = signal<ReadonlyMap<OfferId, Offer>>(initial.offers);
+    this.proposalsSig = signal<ReadonlyMap<OfferProposalId, OfferProposal>>(initial.offerProposals);
     this.rejectionsSig = signal<readonly RejectedSuppression[]>(initial.suppressedRejections);
     this.traceSig = signal<readonly TraceTransaction[]>(initial.trace);
     this.retractedSig = signal<ReadonlySet<TxId>>(initial.retractedTxIds);
@@ -125,11 +146,11 @@ export class ReactiveKernelStore {
       if (prev.beats !== next.beats) this.beatsSig(next.beats);
       if (prev.unbeats !== next.unbeats) this.unbeatsSig(next.unbeats);
       if (prev.sounds !== next.sounds) this.soundsSig(next.sounds);
-      if (prev.soundClasses !== next.soundClasses) this.soundClassesSig(next.soundClasses);
       if (prev.boundaries !== next.boundaries) this.boundariesSig(next.boundaries);
       if (prev.segments !== next.segments) this.segmentsSig(next.segments);
       if (prev.spans !== next.spans) this.spansSig(next.spans);
       if (prev.offers !== next.offers) this.offersSig(next.offers);
+      if (prev.offerProposals !== next.offerProposals) this.proposalsSig(next.offerProposals);
       if (prev.suppressedRejections !== next.suppressedRejections) this.rejectionsSig(next.suppressedRejections);
       if (prev.trace !== next.trace) this.traceSig(next.trace);
       if (prev.retractedTxIds !== next.retractedTxIds) this.retractedSig(next.retractedTxIds);

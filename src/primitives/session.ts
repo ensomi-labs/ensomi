@@ -1,7 +1,7 @@
 import {
-  applyAcceptOfferInState, applyPublishOffersRecords, applyRejectOfferInState, bumpCounterForOps, bumpEntityCounter,
-  commitTransaction, createInitialKernelState, foldKernelJournal, normalizeOfferScope, previewOfferInState,
-  retractTransactionInState, unretractTransactionInState, validateOfferInState,
+  applyAcceptOffersInState, applyPublishOffersRecords, applyRejectOffersInState, bumpCounterForOps, bumpEntityCounter,
+  commitTransaction, createInitialKernelState, extractRecentEdits, foldKernelJournal, normalizeOfferScope,
+  previewOffersInState, retractTransactionInState, unretractTransactionInState, validateOffersInState,
 } from "../kernel/engine.ts";
 import { DagScheduler, type SnapCandidate, type SpecialistRegistry } from "../kernel/scheduler.ts";
 import { createConstraintsSignal } from "../signals/constraints.ts";
@@ -9,11 +9,13 @@ import { createOfferSignals } from "../signals/offers.ts";
 import { ReactiveKernelStore, type TrackedReader, findSegment, isOfferSuppressed } from "../signals/store.ts";
 import {
   type ApprovalId, type AudioBinding, type BeatFlags, type BeatId, type BoundaryId, type ChallengeAuthorization,
-  type ConstraintIntent, type DeltaOp, type EntityKind, type JournalEntry, KernelError, type Offer,
-  type OfferChallenge, type OfferId, type OfferScope, type ProvenanceKind, type PublishedOfferRecord,
-  type RangeUs, type ReadStamp, type SegmentId, type SegmentKinematics, type SegmentRegime, type SignalLane,
-  type SignalTrigger, type SnapRole, type SoundAnchor, type SoundCharacteristics, type SoundClassId,
-  type SoundEndKind, type SoundFacet, type SoundId, type SpanId, type StateDelta, type TxId, type UnbeatId,
+  type ConstraintIntent, type DeltaOp, type EntityKind, type JournalEntry, KernelError, type KernelState,
+  type Offer, type OfferDraft, type OfferGroup, type OfferGroupDraft, type OfferId, type OfferPreview,
+  type OfferProposal, type OfferProposalId, type OfferScope, type OfferValidationResult, type ProposalDraft,
+  type ProvenanceKind, type PublishedOfferRecord, type RangeUs, type ReadStamp, type RecentEdit,
+  type SegmentId, type SegmentKinematics, type SegmentRegime, type SignalLane, type SignalTrigger,
+  type SnapRole, type Sound, type SoundAnchor, type SoundCharacteristics, type SoundEndKind,
+  type SoundFacet, type SoundId, type SpanId, type StateDelta, type TxId, type UnbeatId,
   type Us, entityId, rangeUs, us,
 } from "../types/index.ts";
 
@@ -23,20 +25,183 @@ export interface DraftPayload {
   readonly boundaries?: ReadonlyArray<{ readonly id?: BoundaryId; readonly atUs: Us }>;
   readonly resetDocument?: boolean;
 }
-export interface PublishOfferInput {
-  readonly id?: OfferId; readonly batchId?: string; readonly scope?: OfferScope; readonly lane?: SignalLane;
-  readonly delta: StateDelta; readonly readStamp: ReadStamp; readonly dependsOn?: readonly OfferId[];
-  readonly conflictsWith?: readonly OfferId[]; readonly alternativeGroup?: string;
-  readonly supersedes?: readonly OfferId[]; readonly supersedeSameScope?: boolean;
-  readonly challenges?: readonly OfferChallenge[]; readonly summary?: string;
+
+export interface PublishOfferInput extends OfferDraft {
+  readonly lane?: SignalLane;
+  readonly readStamp: ReadStamp;
 }
-export type SnapBeatInput =
-  | { readonly beatId: BeatId; readonly soundId: SoundId; readonly anchorRole?: SnapRole; readonly anchorAtUs?: Us; readonly intent?: ConstraintIntent | null }
-  | { readonly beatId: BeatId; readonly candidate: SnapCandidate & { readonly soundId?: SoundId; readonly spanEndUs?: Us }; readonly intent?: ConstraintIntent | null };
-export interface KernelSessionOptions { readonly audio: AudioBinding; readonly rootSegmentId?: SegmentId; readonly journal?: readonly JournalEntry[]; readonly specialists?: SpecialistRegistry }
-export type IntentTarget = { readonly kind: "beat" | "unbeat" | "boundary"; readonly id: string } | { readonly kind: "sound"; readonly id: SoundId; readonly facet: SoundFacet };
+
+export type SnapBarTarget =
+  | { readonly kind: "beat"; readonly id: BeatId }
+  | { readonly kind: "boundary"; readonly id: BoundaryId }
+  | { readonly kind: "sound_start"; readonly id: SoundId }
+  | { readonly kind: "sound_end"; readonly id: SoundId };
+
+export interface ResolveBarSnapOptions {
+  readonly atUs?: Us;
+  readonly candidates?: readonly SnapCandidate[];
+  readonly maxDistanceUs: Us | number;
+  readonly roles?: readonly SnapRole[];
+}
+
+export interface BarSnapResolution {
+  readonly bar: SnapBarTarget;
+  readonly atUs: Us;
+  readonly candidate: SnapCandidate;
+  readonly distanceUs: Us;
+}
+
+export type SnapBarInput =
+  | {
+      readonly bar: SnapBarTarget;
+      readonly soundId: SoundId;
+      readonly anchorRole?: SnapRole;
+      readonly anchorAtUs?: Us;
+      readonly intent?: ConstraintIntent | null;
+    }
+  | {
+      readonly bar: SnapBarTarget;
+      readonly candidate: SnapCandidate;
+      readonly intent?: ConstraintIntent | null;
+    }
+  | {
+      readonly bar: SnapBarTarget;
+      readonly atUs?: Us;
+      readonly candidates?: readonly SnapCandidate[];
+      readonly maxDistanceUs: Us | number;
+      readonly roles?: readonly SnapRole[];
+      readonly intent?: ConstraintIntent | null;
+    };
+
+export interface SnapBarResult {
+  readonly snapped: boolean;
+  readonly atUs: Us;
+  readonly txId: TxId;
+  readonly soundId?: SoundId;
+  readonly createdSound: boolean;
+  readonly trigger?: SignalTrigger;
+}
+
+export interface KernelSessionOptions {
+  readonly audio: AudioBinding;
+  readonly rootSegmentId?: SegmentId;
+  readonly journal?: readonly JournalEntry[];
+  readonly specialists?: SpecialistRegistry;
+}
+
+export type IntentTarget =
+  | { readonly kind: "beat" | "unbeat" | "boundary"; readonly id: string }
+  | { readonly kind: "sound"; readonly id: SoundId; readonly facet: SoundFacet };
 
 const idArg = <T extends string>(v: T | { readonly id: T }): T => (typeof v === "string" ? v : v.id);
+
+function intentTargetRange(st: KernelState, target: IntentTarget): RangeUs {
+  if (target.kind === "sound") { const s = st.sounds.get(target.id); return s ? rangeUs(s.startUs, s.endUs) : rangeUs(0, 0); }
+  if (target.kind === "beat") { const b = st.beats.get(target.id as BeatId); return b ? rangeUs(b.atUs, b.atUs) : rangeUs(0, 0); }
+  if (target.kind === "unbeat") { const u = st.unbeats.get(target.id as UnbeatId); return u ? rangeUs(u.atUs, u.atUs) : rangeUs(0, 0); }
+  const b = st.boundaries.get(target.id as BoundaryId);
+  return b ? rangeUs(b.atUs, b.atUs) : rangeUs(0, 0);
+}
+
+function getBarGeometry(state: KernelState, bar: SnapBarTarget): { currentAtUs: Us; minUs: Us; maxUs: Us; excludeSoundId?: SoundId } {
+  const dur = state.audio.durationUs;
+  if (bar.kind === "beat") {
+    const b = state.beats.get(bar.id);
+    if (b === undefined) throw new KernelError("MISSING_ENTITY", `Missing beat ${bar.id}`);
+    return { currentAtUs: b.atUs, minUs: us(0), maxUs: dur };
+  }
+  if (bar.kind === "boundary") {
+    const bnd = state.boundaries.get(bar.id);
+    if (bnd === undefined) throw new KernelError("MISSING_ENTITY", `Missing boundary ${bar.id}`);
+    const leftIdx = state.segments.findIndex((g) => g.endUs === bnd.atUs);
+    const [leftSeg, rightSeg] = leftIdx >= 0 ? [state.segments[leftIdx], state.segments[leftIdx + 1]] : [undefined, undefined];
+    if (!leftSeg || !rightSeg || rightSeg.startUs !== bnd.atUs) throw new KernelError("INVALID_PARTITION", `Discontiguous boundary ${bar.id}`);
+    return { currentAtUs: bnd.atUs, minUs: us(leftSeg.startUs + 1), maxUs: us(rightSeg.endUs - 1) };
+  }
+  const s = state.sounds.get(bar.id);
+  if (s === undefined) throw new KernelError("MISSING_ENTITY", `Missing sound ${bar.id}`);
+  return bar.kind === "sound_start"
+    ? { currentAtUs: s.startUs, minUs: us(0), maxUs: us(s.endUs - 1), excludeSoundId: s.id }
+    : { currentAtUs: s.endUs, minUs: us(s.startUs + 1), maxUs: dur, excludeSoundId: s.id };
+}
+
+export function resolveBarSnap(state: KernelState, bar: SnapBarTarget, options: ResolveBarSnapOptions): BarSnapResolution | null {
+  const geom = getBarGeometry(state, bar);
+  const originUs = options.atUs ?? geom.currentAtUs;
+  const maxDist = us(options.maxDistanceUs);
+  const roleSet = options.roles !== undefined ? new Set<SnapRole>(options.roles) : null;
+  const pool: SnapCandidate[] = options.candidates !== undefined
+    ? [...options.candidates]
+    : Array.from(state.sounds.values())
+        .filter((s) => s.id !== geom.excludeSoundId)
+        .flatMap((s) => s.anchors.map((a) => ({ role: a.role, atUs: a.atUs, confidence: a.confidence ?? 1, soundId: s.id, spanEndUs: s.endUs })));
+
+  const matches = pool.filter((c) => {
+    if (geom.excludeSoundId !== undefined && c.soundId === geom.excludeSoundId) return false;
+    if (roleSet !== null && !roleSet.has(c.role)) return false;
+    if (c.atUs < geom.minUs || c.atUs > geom.maxUs) return false;
+    return Math.abs(c.atUs - originUs) <= maxDist;
+  });
+  if (matches.length === 0) return null;
+  matches.sort((a, b) => Math.abs(a.atUs - originUs) - Math.abs(b.atUs - originUs) || b.confidence - a.confidence || a.atUs - b.atUs);
+  const best = matches[0]!;
+  return { bar, atUs: best.atUs, candidate: best, distanceUs: us(Math.abs(best.atUs - originUs)) };
+}
+
+function buildSoundBarEditOp(
+  s: Sound,
+  sc: Us,
+  ec: Us,
+  explicitEndKind: SoundEndKind | undefined,
+  intent: ConstraintIntent | null,
+  editedStart: boolean,
+  editedEnd: boolean,
+): DeltaOp {
+  const deltaStart = sc - s.startUs;
+  const deltaEnd = ec - s.endUs;
+  const uniformShift = deltaStart === deltaEnd && deltaStart !== 0;
+  let anchors: SoundAnchor[];
+  let endKind: SoundEndKind;
+  const facetIntents: Partial<Record<SoundFacet, ConstraintIntent | null>> = {};
+
+  if (uniformShift) {
+    anchors = s.anchors.map((a) => ({ ...a, atUs: us(Math.min(ec, Math.max(sc, a.atUs + deltaStart))) }));
+    endKind = explicitEndKind ?? s.endKind;
+    facetIntents.anchor = intent;
+  } else {
+    anchors = s.anchors.map((a) => {
+      if (editedStart && sc !== s.startUs && a.atUs === s.startUs) return { ...a, atUs: sc };
+      if (editedEnd && ec !== s.endUs && a.role === "release" && a.atUs === s.endUs) return { ...a, atUs: ec };
+      return { ...a, atUs: us(Math.min(ec, Math.max(sc, a.atUs))) };
+    });
+    endKind = editedEnd ? (explicitEndKind ?? "observed") : (explicitEndKind ?? s.endKind);
+    if (editedStart || (!editedEnd && !editedStart)) facetIntents.anchor = intent;
+    if (editedEnd) facetIntents.span = intent;
+  }
+
+  return {
+    kind: "upsert_sound",
+    id: s.id,
+    startUs: sc,
+    endUs: ec,
+    endKind,
+    provenanceKind: "user",
+    anchors,
+    facetIntents,
+  };
+}
+
+function boundingOfferRange(state: KernelState, offerIds: readonly OfferId[]): RangeUs {
+  let [lo, hi] = [Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY];
+  for (const id of offerIds) {
+    const o = state.offers.get(id);
+    if (o !== undefined) {
+      if (o.scope.range.startUs < lo) lo = o.scope.range.startUs;
+      if (o.scope.range.endUs > hi) hi = o.scope.range.endUs;
+    }
+  }
+  return Number.isFinite(lo) && Number.isFinite(hi) ? rangeUs(lo, hi) : rangeUs(0, state.audio.durationUs);
+}
 
 export function createKernelSession(options: KernelSessionOptions) {
   const seedOpts = options.rootSegmentId !== undefined ? { rootSegmentId: options.rootSegmentId } : undefined;
@@ -44,12 +209,20 @@ export function createKernelSession(options: KernelSessionOptions) {
   const store = new ReactiveKernelStore(options.journal !== undefined && options.journal.length > 0 ? foldKernelJournal(options.audio, options.journal, seedOpts) : seedState);
   const triggers: SignalTrigger[] = [];
   const journalListeners = new Set<(entry: JournalEntry, index: number) => void>();
+  const triggerListeners = new Set<(trigger: SignalTrigger) => void>();
   const computeStats = { constraints: 0, offerStates: 0 };
 
   const compileConstraints = createConstraintsSignal(store, () => { computeStats.constraints += 1; });
-  const { offerStates, actionableOffers } = createOfferSignals(store, () => { computeStats.offerStates += 1; });
+  const { offerStates, actionableOffers, proposalStates, actionableProposals } = createOfferSignals(store, () => { computeStats.offerStates += 1; });
+  const allRecentEdits = store.createDerived(() => {
+    store.traceSig(); store.retractedSig(); store.orphanedSig(); store.rejectionsSig();
+    return extractRecentEdits(seedState, store.state);
+  });
   const scheduler = new DagScheduler({
-    audioHash: options.audio.audioHash, getCurrentState: () => store.state, withReadTracking: (fn) => store.withReadTracking(fn),
+    audioHash: options.audio.audioHash,
+    getCurrentState: () => store.state,
+    getRecentEdits: () => allRecentEdits(),
+    withReadTracking: (fn) => store.withReadTracking(fn),
     ...(options.specialists !== undefined ? { handlers: options.specialists } : {}),
   });
 
@@ -65,6 +238,7 @@ export function createKernelSession(options: KernelSessionOptions) {
   const emitTrigger = (lane: SignalLane, scope: RangeUs, reason: string): SignalTrigger => {
     const trig: SignalTrigger = { lane, scope, reason };
     triggers.push(trig);
+    for (const fn of triggerListeners) fn(trig);
     return trig;
   };
   const commitUser = (label: string, ops: readonly DeltaOp[], prereqIds: readonly string[] = [], createdIds: readonly string[] = [], nextCounter = store.state.nextEntityCounter, allowResetProtected = false): TxId => {
@@ -75,19 +249,27 @@ export function createKernelSession(options: KernelSessionOptions) {
 
   if (options.journal === undefined || options.journal.length === 0) emitTrigger("song_open", rangeUs(0, options.audio.durationUs), "session_open");
 
-  return {
-    store, scheduler, compileConstraints, offerStates, actionableOffers, computeStats,
+  const session = {
+    store, scheduler, compileConstraints, offerStates, actionableOffers, proposalStates, actionableProposals, computeStats,
     triggers: triggers as readonly SignalTrigger[],
     getState: () => store.state,
     getJournal: () => store.state.journal,
     getJournalCursor: () => store.state.journal.length,
     getJournalSlice: (fromCursor: number) => store.state.journal.slice(fromCursor),
+    recentEdits: (maxCount?: number): readonly RecentEdit[] => {
+      const all = allRecentEdits();
+      return maxCount === undefined ? all : maxCount <= 0 ? [] : all.length > maxCount ? all.slice(all.length - maxCount) : all;
+    },
     onJournalEntry(listener: (entry: JournalEntry, index: number) => void): () => void {
       journalListeners.add(listener);
       return () => { journalListeners.delete(listener); };
     },
+    onTrigger(listener: (trigger: SignalTrigger) => void): () => void {
+      triggerListeners.add(listener);
+      return () => { triggerListeners.delete(listener); };
+    },
     withReadTracking: <T>(fn: (reader: TrackedReader) => T) => store.withReadTracking(fn),
-    dispose(): void { journalListeners.clear(); scheduler.dispose(); },
+    dispose(): void { journalListeners.clear(); triggerListeners.clear(); scheduler.dispose(); },
 
     applyDraft(draft: DraftPayload): SignalTrigger {
       let counter = store.state.nextEntityCounter;
@@ -135,7 +317,7 @@ export function createKernelSession(options: KernelSessionOptions) {
       return { unbeatId, txId: tid, trigger: emitTrigger("heavy_recompute", rangeUs(b.atUs, b.atUs), "beat_to_unbeat") };
     },
 
-    placeSound(params: { id?: SoundId; startUs: Us; endUs: Us; endKind?: SoundEndKind; anchors?: readonly SoundAnchor[]; characteristics?: SoundCharacteristics; voiceGroupId?: string; classId?: SoundClassId; intent?: ConstraintIntent | null; facetIntents?: Partial<Record<SoundFacet, ConstraintIntent | null>> }) {
+    placeSound(params: { id?: SoundId; startUs: Us; endUs: Us; endKind?: SoundEndKind; anchors?: readonly SoundAnchor[]; characteristics?: SoundCharacteristics; voiceGroupId?: string; intent?: ConstraintIntent | null; facetIntents?: Partial<Record<SoundFacet, ConstraintIntent | null>> }) {
       const { id, nextCounter } = allocId("sound", params.id);
       const defaultAnchor = params.intent === undefined ? "clamp" : params.intent;
       const facetIntents: Partial<Record<SoundFacet, ConstraintIntent | null>> = { ...(defaultAnchor !== null ? { anchor: defaultAnchor } : {}), ...(params.facetIntents ?? {}) };
@@ -144,15 +326,9 @@ export function createKernelSession(options: KernelSessionOptions) {
         anchors: params.anchors ?? [{ role: "transient_attack", atUs: params.startUs }],
         ...(params.characteristics !== undefined ? { characteristics: params.characteristics } : {}),
         ...(params.voiceGroupId !== undefined ? { voiceGroupId: params.voiceGroupId } : {}),
-        ...(params.classId !== undefined ? { classId: params.classId } : {}),
         ...(Object.keys(facetIntents).length > 0 ? { facetIntents } : {}),
       }], [], [id], nextCounter);
       return { id, txId: tid, trigger: emitTrigger("micro_assist", rangeUs(params.startUs, params.endUs), "place_sound") };
-    },
-
-    placeSoundClass(params: { id?: SoundClassId; label?: string }) {
-      const { id, nextCounter } = allocId("sound_class", params.id);
-      return { id, txId: commitUser("placeSoundClass", [{ kind: "upsert_sound_class", id, provenanceKind: "user", ...(params.label !== undefined ? { label: params.label } : {}) }], [], [id], nextCounter) };
     },
 
     placeBoundary(params: { id?: BoundaryId; atUs: Us; leftSegmentId?: SegmentId; rightSegmentId?: SegmentId; intent?: ConstraintIntent | null }) {
@@ -168,7 +344,7 @@ export function createKernelSession(options: KernelSessionOptions) {
         | { readonly kind: "beat"; readonly id: BeatId; readonly atUs: Us; readonly intent?: ConstraintIntent | null }
         | { readonly kind: "unbeat"; readonly id: UnbeatId; readonly atUs: Us; readonly intent?: ConstraintIntent | null }
         | { readonly kind: "boundary"; readonly id: BoundaryId; readonly atUs: Us; readonly intent?: ConstraintIntent | null }
-        | { readonly kind: "sound"; readonly id: SoundId; readonly startUs: Us; readonly endUs: Us; readonly intent?: ConstraintIntent | null },
+        | { readonly kind: "sound"; readonly id: SoundId; readonly startUs?: Us; readonly endUs?: Us; readonly endKind?: SoundEndKind; readonly intent?: ConstraintIntent | null },
     ): { txId: TxId; changed: boolean; trigger?: SignalTrigger } {
       const st = store.state;
       const clamp = (v: Us): Us => (v > st.audio.durationUs ? st.audio.durationUs : v);
@@ -177,51 +353,111 @@ export function createKernelSession(options: KernelSessionOptions) {
         const b = st.beats.get(target.id);
         if (b === undefined) throw new KernelError("MISSING_ENTITY", `Missing beat ${target.id}`);
         const c = clamp(target.atUs);
-        return c === b.atUs && target.intent === undefined ? { txId: st.nextTxId, changed: false } : { txId: commitUser("moveBeat", [{ kind: "upsert_beat", id: b.id, atUs: c, provenanceKind: "user", intent }], [b.id]), changed: true, trigger: emitTrigger("micro_assist", rangeUs(Math.min(b.atUs, c), Math.max(b.atUs, c)), "move_beat") };
+        return c === b.atUs && target.intent === undefined
+          ? { txId: st.nextTxId, changed: false }
+          : { txId: commitUser("moveBeat", [{ kind: "upsert_beat", id: b.id, atUs: c, provenanceKind: "user", intent }], [b.id]), changed: true, trigger: emitTrigger("micro_assist", rangeUs(Math.min(b.atUs, c), Math.max(b.atUs, c)), "move_beat") };
       }
       if (target.kind === "unbeat") {
         const u = st.unbeats.get(target.id);
         if (u === undefined) throw new KernelError("MISSING_ENTITY", `Missing unbeat ${target.id}`);
         const c = clamp(target.atUs);
-        return c === u.atUs && target.intent === undefined ? { txId: st.nextTxId, changed: false } : { txId: commitUser("moveUnbeat", [{ kind: "upsert_unbeat", id: u.id, atUs: c, provenanceKind: "user", intent }], [u.id]), changed: true, trigger: emitTrigger("heavy_recompute", rangeUs(Math.min(u.atUs, c), Math.max(u.atUs, c)), "move_unbeat") };
+        return c === u.atUs && target.intent === undefined
+          ? { txId: st.nextTxId, changed: false }
+          : { txId: commitUser("moveUnbeat", [{ kind: "upsert_unbeat", id: u.id, atUs: c, provenanceKind: "user", intent }], [u.id]), changed: true, trigger: emitTrigger("heavy_recompute", rangeUs(Math.min(u.atUs, c), Math.max(u.atUs, c)), "move_unbeat") };
       }
       if (target.kind === "boundary") {
         const bnd = st.boundaries.get(target.id);
         if (bnd === undefined) throw new KernelError("MISSING_ENTITY", `Missing boundary ${target.id}`);
-        return target.atUs === bnd.atUs && target.intent === undefined ? { txId: st.nextTxId, changed: false } : { txId: commitUser("moveBoundary", [{ kind: "move_boundary", id: bnd.id, atUs: target.atUs, provenanceKind: "user", intent }], [bnd.id]), changed: true, trigger: emitTrigger("heavy_recompute", rangeUs(Math.min(bnd.atUs, target.atUs), Math.max(bnd.atUs, target.atUs)), "move_boundary") };
+        return target.atUs === bnd.atUs && target.intent === undefined
+          ? { txId: st.nextTxId, changed: false }
+          : { txId: commitUser("moveBoundary", [{ kind: "move_boundary", id: bnd.id, atUs: target.atUs, provenanceKind: "user", intent }], [bnd.id]), changed: true, trigger: emitTrigger("heavy_recompute", rangeUs(Math.min(bnd.atUs, target.atUs), Math.max(bnd.atUs, target.atUs)), "move_boundary") };
       }
       const s = st.sounds.get(target.id);
       if (s === undefined) throw new KernelError("MISSING_ENTITY", `Missing sound ${target.id}`);
-      const [sc, ec] = [clamp(target.startUs), clamp(target.endUs)];
-      if (sc === s.startUs && ec === s.endUs && target.intent === undefined) return { txId: st.nextTxId, changed: false };
-      const anchors = s.anchors.map((a) => ({ ...a, atUs: us(Math.min(ec, Math.max(sc, a.atUs + sc - s.startUs))) }));
-      return { txId: commitUser("moveSound", [{ kind: "upsert_sound", id: s.id, startUs: sc, endUs: ec, endKind: s.endKind, provenanceKind: "user", anchors, ...(intent !== null ? { facetIntents: { anchor: intent } } : {}) }], [s.id]), changed: true, trigger: emitTrigger("micro_assist", rangeUs(sc, ec), "move_sound") };
+      const sc = target.startUs !== undefined ? clamp(target.startUs) : s.startUs;
+      const ec = target.endUs !== undefined ? clamp(target.endUs) : s.endUs;
+      if (sc === s.startUs && ec === s.endUs && (target.endKind === undefined || target.endKind === s.endKind) && target.intent === undefined) {
+        return { txId: st.nextTxId, changed: false };
+      }
+      const editedStart = target.startUs !== undefined && (sc !== s.startUs || target.endUs === undefined);
+      const editedEnd = (target.endUs !== undefined && (ec !== s.endUs || target.startUs === undefined)) || (target.endKind !== undefined && target.endKind !== s.endKind);
+      const op = buildSoundBarEditOp(s, sc, ec, target.endKind, intent, editedStart, editedEnd);
+      const tid = commitUser("moveSound", [op], [s.id]);
+      return {
+        txId: tid,
+        changed: true,
+        trigger: emitTrigger("micro_assist", rangeUs(Math.min(s.startUs, sc), Math.max(s.endUs, ec)), "move_sound"),
+      };
     },
 
-    snapBeat(params: SnapBeatInput) {
+    snap(input: SnapBarInput): SnapBarResult {
       const st = store.state;
-      const b = st.beats.get(params.beatId);
-      if (b === undefined) throw new KernelError("MISSING_ENTITY", `Missing beat ${params.beatId}`);
-      const intent = params.intent === undefined ? "clamp" : params.intent;
-      if ("soundId" in params) {
-        const s = st.sounds.get(params.soundId);
-        if (s === undefined) throw new KernelError("MISSING_ENTITY", `Missing sound ${params.soundId}`);
-        const role: SnapRole = params.anchorRole ?? s.anchors[0]?.role ?? "transient_attack";
-        const anchorAtUs = params.anchorAtUs ?? s.anchors.find((a) => a.role === role)?.atUs ?? s.startUs;
-        return { txId: commitUser("snapBeat", [{ kind: "upsert_beat", id: b.id, atUs: anchorAtUs, provenanceKind: "user", intent, boundTo: { soundId: s.id, anchorRole: role, anchorAtUs } }], [b.id, s.id]), soundId: s.id, createdSound: false, trigger: emitTrigger("micro_assist", rangeUs(anchorAtUs, anchorAtUs), "snap_beat") };
+      const bar = input.bar;
+      const geom = getBarGeometry(st, bar);
+      const intent = input.intent === undefined ? "clamp" : input.intent;
+
+      let candidate: SnapCandidate;
+      if ("soundId" in input) {
+        const s = st.sounds.get(input.soundId);
+        if (s === undefined) throw new KernelError("MISSING_ENTITY", `Missing sound ${input.soundId}`);
+        if (geom.excludeSoundId === input.soundId) throw new KernelError("INVALID_OPERATION", `Cannot snap ${bar.kind} ${bar.id} to its own sound`);
+        const role: SnapRole = input.anchorRole ?? (bar.kind === "sound_end" ? (s.anchors.find((a) => a.role === "release")?.role ?? s.anchors[0]?.role ?? "release") : (s.anchors[0]?.role ?? "transient_attack"));
+        const anchorAtUs = input.anchorAtUs ?? s.anchors.find((a) => a.role === role)?.atUs ?? (bar.kind === "sound_end" ? s.endUs : s.startUs);
+        candidate = { role, atUs: anchorAtUs, confidence: 1, soundId: s.id, spanEndUs: s.endUs };
+      } else if ("candidate" in input) {
+        if (geom.excludeSoundId !== undefined && input.candidate.soundId === geom.excludeSoundId) {
+          throw new KernelError("INVALID_OPERATION", `Cannot snap ${bar.kind} ${bar.id} to its own sound`);
+        }
+        candidate = input.candidate;
+      } else {
+        const resolved = resolveBarSnap(st, bar, input);
+        if (resolved === null) return { snapped: false, atUs: geom.currentAtUs, txId: st.nextTxId, createdSound: false };
+        candidate = resolved.candidate;
       }
-      const cand = params.candidate;
-      if (cand.soundId !== undefined && st.sounds.has(cand.soundId)) {
-        return { txId: commitUser("snapBeat", [{ kind: "upsert_beat", id: b.id, atUs: cand.atUs, provenanceKind: "user", intent, boundTo: { soundId: cand.soundId, anchorRole: cand.role, anchorAtUs: cand.atUs } }], [b.id, cand.soundId]), soundId: cand.soundId, createdSound: false, trigger: emitTrigger("micro_assist", rangeUs(cand.atUs, cand.atUs), "snap_beat") };
+
+      const atUs = us(Math.min(geom.maxUs, Math.max(geom.minUs, candidate.atUs)));
+      const persistedSoundId = candidate.soundId !== undefined && st.sounds.has(candidate.soundId) ? candidate.soundId : undefined;
+
+      if (bar.kind === "beat") {
+        if (persistedSoundId !== undefined) {
+          const tid = commitUser("snapBeat", [{ kind: "upsert_beat", id: bar.id, atUs, provenanceKind: "user", intent, boundTo: { soundId: persistedSoundId, anchorRole: candidate.role, anchorAtUs: atUs } }], [bar.id, persistedSoundId]);
+          return { snapped: true, atUs, txId: tid, soundId: persistedSoundId, createdSound: false, trigger: emitTrigger("micro_assist", rangeUs(atUs, atUs), "snap_beat") };
+        }
+        const dur = st.audio.durationUs;
+        const [startUs, endUs] = atUs === dur ? [us(dur - 1), dur] : [atUs, us(Math.min(dur, Math.max(atUs + 1, candidate.spanEndUs ?? atUs + 50_000)))];
+        const { id: soundId, nextCounter } = allocId("sound", candidate.soundId);
+        const tid = commitUser("snapBeat", [
+          { kind: "upsert_sound", id: soundId, startUs, endUs, endKind: "estimated", provenanceKind: "user", anchors: [{ role: candidate.role, atUs, confidence: candidate.confidence }] },
+          { kind: "upsert_beat", id: bar.id, atUs, provenanceKind: "user", intent, boundTo: { soundId, anchorRole: candidate.role, anchorAtUs: atUs } },
+        ], [bar.id], [soundId], nextCounter);
+        return { snapped: true, atUs, txId: tid, soundId, createdSound: true, trigger: emitTrigger("micro_assist", rangeUs(startUs, endUs), "snap_beat") };
       }
-      const dur = st.audio.durationUs;
-      const [startUs, endUs] = cand.atUs === dur ? [us(dur - 1), dur] : [cand.atUs, us(Math.min(dur, Math.max(cand.atUs + 1, cand.spanEndUs ?? cand.atUs + 50_000)))];
-      const { id: soundId, nextCounter } = allocId("sound", cand.soundId);
-      const tid = commitUser("snapBeat", [
-        { kind: "upsert_sound", id: soundId, startUs, endUs, endKind: "estimated", provenanceKind: "user", anchors: [{ role: cand.role, atUs: cand.atUs, confidence: cand.confidence }] },
-        { kind: "upsert_beat", id: b.id, atUs: cand.atUs, provenanceKind: "user", intent, boundTo: { soundId, anchorRole: cand.role, anchorAtUs: cand.atUs } },
-      ], [b.id], [soundId], nextCounter);
-      return { txId: tid, soundId, createdSound: true, trigger: emitTrigger("micro_assist", rangeUs(startUs, endUs), "snap_beat") };
+
+      if (bar.kind === "boundary") {
+        const bnd = st.boundaries.get(bar.id)!;
+        const tid = commitUser("snapBoundary", [{ kind: "move_boundary", id: bar.id, atUs, provenanceKind: "user", intent }], [bar.id]);
+        return {
+          snapped: true,
+          atUs,
+          txId: tid,
+          ...(persistedSoundId !== undefined ? { soundId: persistedSoundId } : {}),
+          createdSound: false,
+          trigger: emitTrigger("heavy_recompute", rangeUs(Math.min(bnd.atUs, atUs), Math.max(bnd.atUs, atUs)), "snap_boundary"),
+        };
+      }
+
+      const s = st.sounds.get(bar.id)!;
+      const [sc, ec] = bar.kind === "sound_start" ? [atUs, s.endUs] : [s.startUs, atUs];
+      const op = buildSoundBarEditOp(s, sc, ec, bar.kind === "sound_end" ? "observed" : undefined, intent, bar.kind === "sound_start", bar.kind === "sound_end");
+      const tid = commitUser(bar.kind === "sound_start" ? "snapSoundStart" : "snapSoundEnd", [op], [s.id]);
+      return {
+        snapped: true,
+        atUs,
+        txId: tid,
+        ...(persistedSoundId !== undefined ? { soundId: persistedSoundId } : {}),
+        createdSound: false,
+        trigger: emitTrigger("micro_assist", rangeUs(Math.min(s.startUs, sc), Math.max(s.endUs, ec)), bar.kind === "sound_start" ? "snap_sound_start" : "snap_sound_end"),
+      };
     },
 
     shiftBeats(params: { range: RangeUs; deltaUs: number; includeClamped?: boolean }) {
@@ -236,10 +472,15 @@ export function createKernelSession(options: KernelSessionOptions) {
     },
 
     setIntent(target: IntentTarget & { readonly intent?: ConstraintIntent }, explicitIntent?: ConstraintIntent) {
-      return { txId: commitUser("setIntent", [{ kind: "set_intent", targetKind: target.kind, id: target.id, intent: explicitIntent ?? target.intent ?? "clamp", ...(target.kind === "sound" ? { facet: target.facet } : {}) }], [target.id]) };
+      const range = intentTargetRange(store.state, target);
+      const tid = commitUser("setIntent", [{ kind: "set_intent", targetKind: target.kind, id: target.id, intent: explicitIntent ?? target.intent ?? "clamp", ...(target.kind === "sound" ? { facet: target.facet } : {}) }], [target.id]);
+      return { txId: tid, trigger: emitTrigger("heavy_recompute", range, "set_intent") };
     },
+
     clearIntent(target: IntentTarget) {
-      return { txId: commitUser("clearIntent", [{ kind: "set_intent", targetKind: target.kind, id: target.id, intent: null, ...(target.kind === "sound" ? { facet: target.facet } : {}) }], [target.id]) };
+      const range = intentTargetRange(store.state, target);
+      const tid = commitUser("clearIntent", [{ kind: "set_intent", targetKind: target.kind, id: target.id, intent: null, ...(target.kind === "sound" ? { facet: target.facet } : {}) }], [target.id]);
+      return { txId: tid, trigger: emitTrigger("heavy_recompute", range, "clear_intent") };
     },
 
     removeBeat(target: BeatId | { readonly id: BeatId }) {
@@ -292,30 +533,47 @@ export function createKernelSession(options: KernelSessionOptions) {
       return { mergedSegmentId, createdSpanIds: createdSpanIds as readonly SpanId[], txId: commitUser("removeBoundary", ops, [id, left.id, right.id], created, counter), trigger: emitTrigger("heavy_recompute", rangeUs(left.startUs, right.endUs), "remove_boundary") };
     },
 
-    keep<T extends { readonly kind: "segment"; readonly segmentId: SegmentId; readonly approvalId?: ApprovalId } | { readonly kind: "span"; readonly id?: SpanId; readonly startUs: Us; readonly endUs: Us; readonly approvalId?: ApprovalId }>(target: T): { txId: TxId; id: T extends { readonly kind: "segment" } ? SegmentId : SpanId } {
+    keep<T extends { readonly kind: "segment"; readonly segmentId: SegmentId; readonly approvalId?: ApprovalId } | { readonly kind: "span"; readonly id?: SpanId; readonly startUs: Us; readonly endUs: Us; readonly approvalId?: ApprovalId }>(
+      target: T,
+    ): { txId: TxId; id: T extends { readonly kind: "segment" } ? SegmentId : SpanId; trigger: SignalTrigger } {
       const st = store.state;
       const approval = { id: target.approvalId ?? entityId("approval", `app_${st.nextTxId}`), txId: st.nextTxId, createdAtRev: st.nextRevision };
-      if (target.kind === "segment") return { txId: commitUser("keepSegment", [{ kind: "update_segment", id: target.segmentId, approval }], [target.segmentId]), id: target.segmentId } as { txId: TxId; id: T extends { readonly kind: "segment" } ? SegmentId : SpanId };
+      if (target.kind === "segment") {
+        const seg = findSegment(st, target.segmentId);
+        if (seg === undefined) throw new KernelError("MISSING_ENTITY", `Missing segment ${target.segmentId}`);
+        const tid = commitUser("keepSegment", [{ kind: "update_segment", id: target.segmentId, approval }], [target.segmentId]);
+        const trigger = emitTrigger("heavy_recompute", rangeUs(seg.startUs, seg.endUs), "keep_segment");
+        return { txId: tid, id: target.segmentId, trigger } as { txId: TxId; id: T extends { readonly kind: "segment" } ? SegmentId : SpanId; trigger: SignalTrigger };
+      }
       const { id: spanId, nextCounter } = allocId("span", target.id);
       const exists = st.spans.has(spanId);
-      return { txId: commitUser("keepSpan", [{ kind: "upsert_span", id: spanId, startUs: target.startUs, endUs: target.endUs, policy: "keep", approval }], exists ? [spanId] : [], exists ? [] : [spanId], nextCounter), id: spanId } as { txId: TxId; id: T extends { readonly kind: "segment" } ? SegmentId : SpanId };
+      const tid = commitUser("keepSpan", [{ kind: "upsert_span", id: spanId, startUs: target.startUs, endUs: target.endUs, policy: "keep", approval }], exists ? [spanId] : [], exists ? [] : [spanId], nextCounter);
+      const trigger = emitTrigger("heavy_recompute", rangeUs(target.startUs, target.endUs), "keep_span");
+      return { txId: tid, id: spanId, trigger } as { txId: TxId; id: T extends { readonly kind: "segment" } ? SegmentId : SpanId; trigger: SignalTrigger };
     },
 
     free(target: { readonly kind: "segment"; readonly segmentId: SegmentId; readonly setFreeRegime?: boolean } | { readonly kind: "span"; readonly spanId: SpanId } | { readonly kind: "span"; readonly id?: SpanId; readonly startUs: Us; readonly endUs: Us }) {
       const st = store.state;
       if (target.kind === "segment") {
-        if (!findSegment(st, target.segmentId)) throw new KernelError("MISSING_ENTITY", `Missing segment ${target.segmentId}`);
-        return { txId: commitUser("freeSegment", [{ kind: "update_segment", id: target.segmentId, approval: null, ...(target.setFreeRegime === true ? { regime: "free" } : {}) }], [target.segmentId]), id: target.segmentId };
+        const seg = findSegment(st, target.segmentId);
+        if (!seg) throw new KernelError("MISSING_ENTITY", `Missing segment ${target.segmentId}`);
+        const tid = commitUser("freeSegment", [{ kind: "update_segment", id: target.segmentId, approval: null, ...(target.setFreeRegime === true ? { regime: "free" } : {}) }], [target.segmentId]);
+        return { txId: tid, id: target.segmentId, trigger: emitTrigger("heavy_recompute", rangeUs(seg.startUs, seg.endUs), "free_segment") };
       }
       if ("spanId" in target) {
         const sp = st.spans.get(target.spanId);
         if (sp === undefined) throw new KernelError("MISSING_ENTITY", `Missing span ${target.spanId}`);
-        return { txId: commitUser("freeSpan", [{ kind: "upsert_span", id: sp.id, startUs: sp.startUs, endUs: sp.endUs, policy: "free", approval: null }], [sp.id]), id: sp.id };
+        const tid = commitUser("freeSpan", [{ kind: "upsert_span", id: sp.id, startUs: sp.startUs, endUs: sp.endUs, policy: "free", approval: null }], [sp.id]);
+        return { txId: tid, id: sp.id, trigger: emitTrigger("heavy_recompute", rangeUs(sp.startUs, sp.endUs), "free_span") };
       }
       const existingExact = target.id !== undefined ? st.spans.get(target.id) : Array.from(st.spans.values()).find((p) => p.startUs === target.startUs && p.endUs === target.endUs);
-      if (existingExact !== undefined) return { txId: commitUser("freeSpan", [{ kind: "upsert_span", id: existingExact.id, startUs: target.startUs, endUs: target.endUs, policy: "free", approval: null }], [existingExact.id]), id: existingExact.id };
+      if (existingExact !== undefined) {
+        const tid = commitUser("freeSpan", [{ kind: "upsert_span", id: existingExact.id, startUs: target.startUs, endUs: target.endUs, policy: "free", approval: null }], [existingExact.id]);
+        return { txId: tid, id: existingExact.id, trigger: emitTrigger("heavy_recompute", rangeUs(target.startUs, target.endUs), "free_span") };
+      }
       const { id: spanId, nextCounter } = allocId("span", target.id);
-      return { txId: commitUser("freeSpan", [{ kind: "upsert_span", id: spanId, startUs: target.startUs, endUs: target.endUs, policy: "free", approval: null }], [], [spanId], nextCounter), id: spanId };
+      const tid = commitUser("freeSpan", [{ kind: "upsert_span", id: spanId, startUs: target.startUs, endUs: target.endUs, policy: "free", approval: null }], [], [spanId], nextCounter);
+      return { txId: tid, id: spanId, trigger: emitTrigger("heavy_recompute", rangeUs(target.startUs, target.endUs), "free_span") };
     },
 
     freeRange(params: { startUs: Us; endUs: Us; createFreeSpan?: boolean }) {
@@ -375,32 +633,161 @@ export function createKernelSession(options: KernelSessionOptions) {
           id: oid, scope, lane: inp.lane ?? "heavy_recompute", delta: inp.delta, readStamp: inp.readStamp,
           dependsOn: [...(inp.dependsOn ?? [])], conflictsWith: [...(inp.conflictsWith ?? [])],
           supersedes: Array.from(new Set([...(inp.supersedes ?? []), ...autoSup])), challenges: [...(inp.challenges ?? [])],
-          ...(inp.batchId !== undefined ? { batchId: inp.batchId } : {}),
           ...(inp.alternativeGroup !== undefined ? { alternativeGroup: inp.alternativeGroup } : {}),
           ...(inp.summary !== undefined ? { summary: inp.summary } : {}),
         });
       }
       if (records.length === 0) return [];
-      const { state: next, published } = applyPublishOffersRecords(st, records, counter);
+      const { state: next, published } = applyPublishOffersRecords(st, records, undefined, counter);
       commitNextState(next);
       return published;
     },
 
-    validateOffer(offerId: OfferId, authorizations: readonly ChallengeAuthorization[] = []) {
-      const offer = store.state.offers.get(offerId);
-      return offer === undefined ? { valid: false, stale: false, suppressed: false, code: "INVALID_OFFER" as const, message: "Unknown offer" } : validateOfferInState(store.state, offer, authorizations);
+    publishProposals(drafts: readonly ProposalDraft[], defaultReadStamp?: ReadStamp): readonly OfferProposal[] {
+      const st = store.state;
+      let counter = st.nextEntityCounter;
+      const records: PublishedOfferRecord[] = [];
+      const proposals: OfferProposal[] = [];
+
+      const compileOfferDraft = (inp: OfferDraft, lane: SignalLane, defaultScope: OfferScope, fallbackStamp: ReadStamp): OfferId | null => {
+        const oid = inp.id !== undefined ? ((counter = bumpEntityCounter(counter, inp.id)), inp.id) : entityId("offer", `e${counter++}`);
+        counter = bumpCounterForOps(counter, inp.delta.ops);
+        if (isOfferSuppressed(inp.delta.ops, st)) return null;
+        const scope = inp.scope ?? defaultScope;
+        const autoSup = inp.supersedeSameScope === true
+          ? Array.from(st.offers.values()).filter((p) => p.status === "pending" && p.scope.kind === scope.kind && p.scope.range.startUs === scope.range.startUs && p.scope.range.endUs === scope.range.endUs).map((p) => p.id)
+          : [];
+        records.push({
+          id: oid,
+          scope,
+          lane,
+          delta: inp.delta,
+          readStamp: inp.readStamp ?? fallbackStamp,
+          dependsOn: [...(inp.dependsOn ?? [])],
+          conflictsWith: [...(inp.conflictsWith ?? [])],
+          supersedes: Array.from(new Set([...(inp.supersedes ?? []), ...autoSup])),
+          challenges: [...(inp.challenges ?? [])],
+          ...(inp.alternativeGroup !== undefined ? { alternativeGroup: inp.alternativeGroup } : {}),
+          ...(inp.summary !== undefined ? { summary: inp.summary } : {}),
+        });
+        return oid;
+      };
+
+      const compileGroupDraft = (gd: OfferGroupDraft, lane: SignalLane, parentScope: OfferScope, fallbackStamp: ReadStamp): { group: OfferGroup; hadDrafts: boolean } => {
+        const gid = gd.id !== undefined ? ((counter = bumpEntityCounter(counter, gd.id)), gd.id) : entityId("offer_group", `e${counter++}`);
+        const groupScope = gd.scope ?? parentScope;
+        const offerIds: OfferId[] = [...(gd.offerIds ?? [])];
+        let hadDrafts = (gd.offers?.length ?? 0) > 0 || offerIds.length > 0;
+        for (const od of gd.offers ?? []) {
+          const oid = compileOfferDraft(od, lane, groupScope, fallbackStamp);
+          if (oid !== null) offerIds.push(oid);
+        }
+        const childGroups: OfferGroup[] = [];
+        for (const cg of gd.groups ?? []) {
+          const compiledChild = compileGroupDraft(cg, lane, groupScope, fallbackStamp);
+          if (compiledChild.hadDrafts) hadDrafts = true;
+          if (!compiledChild.hadDrafts || compiledChild.group.offerIds.length > 0 || (compiledChild.group.groups?.length ?? 0) > 0) {
+            childGroups.push(compiledChild.group);
+          }
+        }
+        return {
+          hadDrafts,
+          group: {
+            id: gid,
+            offerIds,
+            ...(gd.kind !== undefined ? { kind: gd.kind } : {}),
+            ...(gd.label !== undefined ? { label: gd.label } : {}),
+            ...(gd.scope !== undefined ? { scope: gd.scope } : {}),
+            ...(gd.alternativeGroup !== undefined ? { alternativeGroup: gd.alternativeGroup } : {}),
+            ...(childGroups.length > 0 ? { groups: childGroups } : {}),
+          },
+        };
+      };
+
+      for (const draft of drafts) {
+        const pid = draft.id !== undefined ? ((counter = bumpEntityCounter(counter, draft.id)), draft.id) : entityId("offer_proposal", `e${counter++}`);
+        const lane: SignalLane = draft.lane ?? "heavy_recompute";
+        const propScope = normalizeOfferScope(st.audio, draft.scope);
+        const fallbackStamp: ReadStamp = draft.readStamp ?? defaultReadStamp ?? { layers: {}, entities: {} };
+        const offerIds: OfferId[] = [...(draft.offerIds ?? [])];
+        let hadDrafts = (draft.offers?.length ?? 0) > 0 || offerIds.length > 0;
+        for (const od of draft.offers ?? []) {
+          const oid = compileOfferDraft(od, lane, propScope, fallbackStamp);
+          if (oid !== null) offerIds.push(oid);
+        }
+        const groups: OfferGroup[] = [];
+        for (const gd of draft.groups ?? []) {
+          const compiledGroup = compileGroupDraft(gd, lane, propScope, fallbackStamp);
+          if (compiledGroup.hadDrafts) hadDrafts = true;
+          if (!compiledGroup.hadDrafts || compiledGroup.group.offerIds.length > 0 || (compiledGroup.group.groups?.length ?? 0) > 0) {
+            groups.push(compiledGroup.group);
+          }
+        }
+        if (hadDrafts && offerIds.length === 0 && groups.length === 0) continue;
+
+        const autoSupProps: OfferProposalId[] = draft.supersedeSameScope === true
+          ? Array.from(st.offerProposals.values())
+              .filter((p) => p.scope.kind === propScope.kind && p.scope.range.startUs === propScope.range.startUs && p.scope.range.endUs === propScope.range.endUs)
+              .map((p) => p.id)
+          : [];
+        const supersedesProposals = Array.from(new Set([...(draft.supersedesProposals ?? []), ...autoSupProps]));
+
+        proposals.push({
+          id: pid,
+          lane,
+          scope: propScope,
+          offerIds,
+          groups,
+          ...(draft.summary !== undefined ? { summary: draft.summary } : {}),
+          ...(draft.alternativeGroup !== undefined ? { alternativeGroup: draft.alternativeGroup } : {}),
+          ...(supersedesProposals.length > 0 ? { supersedesProposals } : {}),
+        });
+      }
+
+      if (records.length === 0 && proposals.length === 0) return [];
+      const { state: next, publishedProposals } = applyPublishOffersRecords(st, records, proposals, counter);
+      commitNextState(next);
+      return publishedProposals;
     },
-    previewOffer(offerId: OfferId, authorizations: readonly ChallengeAuthorization[] = []) {
-      const offer = store.state.offers.get(offerId);
-      if (offer === undefined) throw new KernelError("MISSING_ENTITY", `Missing offer ${offerId}`);
-      return previewOfferInState(store.state, offer, authorizations);
+
+    publishProposal(draft: ProposalDraft, defaultReadStamp?: ReadStamp): OfferProposal | undefined {
+      return session.publishProposals([draft], defaultReadStamp)[0];
+    },
+
+    validateOffers(offerIds: readonly OfferId[], authorizations: readonly ChallengeAuthorization[] = []): OfferValidationResult {
+      return validateOffersInState(store.state, offerIds, authorizations);
+    },
+    validateOffer(offerId: OfferId, authorizations: readonly ChallengeAuthorization[] = []): OfferValidationResult {
+      return session.validateOffers([offerId], authorizations);
+    },
+
+    previewOffers(offerIds: readonly OfferId[], authorizations: readonly ChallengeAuthorization[] = []): OfferPreview {
+      return previewOffersInState(store.state, offerIds, authorizations);
+    },
+    previewOffer(offerId: OfferId, authorizations: readonly ChallengeAuthorization[] = []): OfferPreview {
+      return session.previewOffers([offerId], authorizations);
+    },
+
+    acceptOffers(offerIds: readonly OfferId[], authorizations: readonly ChallengeAuthorization[] = []) {
+      const { state: next, txId: tid, acceptedOfferIds } = applyAcceptOffersInState(store.state, offerIds, authorizations);
+      commitNextState(next);
+      const trigger = emitTrigger("heavy_recompute", boundingOfferRange(next, acceptedOfferIds), "accept_offers");
+      return { txId: tid, acceptedOfferIds, trigger };
     },
     acceptOffer(offerId: OfferId, authorizations: readonly ChallengeAuthorization[] = []) {
-      const { state: next, txId: tid, acceptedOfferIds } = applyAcceptOfferInState(store.state, offerId, authorizations);
-      commitNextState(next);
-      return { txId: tid, acceptedOfferIds };
+      return session.acceptOffers([offerId], authorizations);
     },
-    rejectOffer(offerId: OfferId): void { commitNextState(applyRejectOfferInState(store.state, offerId)); },
+
+    rejectOffers(offerIds: readonly OfferId[]) {
+      const next = applyRejectOffersInState(store.state, offerIds);
+      commitNextState(next);
+      const uniqueIds = Array.from(new Set(offerIds));
+      const trigger = emitTrigger("heavy_recompute", boundingOfferRange(next, uniqueIds), "reject_offers");
+      return { rejectedOfferIds: uniqueIds as readonly OfferId[], trigger };
+    },
+    rejectOffer(offerId: OfferId) {
+      return session.rejectOffers([offerId]);
+    },
 
     undo(): { changed: boolean; txId?: TxId } {
       const st = store.state;
@@ -427,6 +814,8 @@ export function createKernelSession(options: KernelSessionOptions) {
     retract(targetTxId: TxId): void { commitNextState(retractTransactionInState(seedState, store.state, targetTxId)); },
     unretract(targetTxId: TxId): void { commitNextState(unretractTransactionInState(seedState, store.state, targetTxId)); },
   };
+
+  return session;
 }
 
 export type KernelSession = ReturnType<typeof createKernelSession>;

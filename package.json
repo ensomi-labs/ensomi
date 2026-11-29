@@ -32,13 +32,13 @@
     "registry": "https://registry.npmjs.org/"
   },
   "scripts": {
-    "quint:typecheck": "quint typecheck spec/kernel.qnt",
-    "quint:test": "quint test --backend=typescript spec/kernel.qnt",
-    "quint:verify": "quint run --backend=typescript --verbosity=1 spec/kernel.qnt --invariant=allInvariants --max-samples=250 --max-steps=16 --seed=0x454e534f4d49",
+    "quint:typecheck": "quint typecheck spec/scheduler.qnt && quint typecheck spec/kernel.qnt",
+    "quint:test": "quint test --backend=typescript spec/scheduler.qnt && quint test --backend=typescript spec/kernel.qnt",
+    "quint:verify": "quint run --backend=typescript --verbosity=1 spec/scheduler.qnt --invariant=allInvariants --max-samples=250 --max-steps=16 --seed=0x454e534f4d49 && quint run --backend=typescript --verbosity=1 spec/kernel.qnt --invariant=allInvariants --max-samples=250 --max-steps=16 --seed=0x454e534f4d49",
     "typecheck": "tsc --noEmit",
     "build": "tsdown",
     "test": "node --test test/*.test.ts",
-    "test:dist": "node --input-type=module -e \"import * as pkg from './dist/index.js'; if (typeof pkg.createKernelSession !== 'function' || typeof pkg.DagScheduler !== 'function' || typeof pkg.foldKernelJournal !== 'function') throw new Error('Invalid dist exports');\"",
+    "test:dist": "node --input-type=module -e \"import * as pkg from './dist/index.js'; for (const fn of ['createKernelSession', 'DagScheduler', 'foldKernelJournal', 'resolveBarSnap', 'buildRangeReadStamp', 'collectKeptRegions', 'evaluateProposalInState', 'extractRecentEdits', 'resolveOfferBatch']) if (typeof pkg[fn] !== 'function') throw new Error('Missing dist export: ' + fn);\"",
     "check": "npm run quint:typecheck && npm run quint:test && npm run quint:verify && npm run typecheck && npm run build && npm run test && npm run test:dist"
   },
   "dependencies": {

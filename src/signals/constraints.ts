@@ -1,5 +1,8 @@
 import { computed } from "alien-signals";
-import type { Beat, Boundary, ConstraintIR, RangeUs, Segment, Sound, SoundFacet, SoundId, Span, Unbeat } from "../types/index.ts";
+import {
+  type Beat, type Boundary, type ConstraintIR, type KeptRegion, type RangeUs,
+  type Segment, type Sound, type SoundFacet, type SoundId, type Span, type Unbeat, us,
+} from "../types/index.ts";
 import type { ReactiveKernelStore, TrackedReader } from "./store.ts";
 
 export function isBindingStale(beat: Beat, getSound: (id: SoundId) => Sound | undefined): boolean {
@@ -8,6 +11,42 @@ export function isBindingStale(beat: Beat, getSound: (id: SoundId) => Sound | un
   if (snd === undefined) return true;
   const anchorAt = snd.anchors.find((a) => a.role === beat.boundTo?.anchorRole)?.atUs ?? snd.startUs;
   return anchorAt !== beat.boundTo.anchorAtUs || beat.atUs !== anchorAt;
+}
+
+export function collectKeptRegions(reader: TrackedReader): readonly KeptRegion[] {
+  const fullRange: RangeUs = { startUs: us(0), endUs: reader.audio().durationUs };
+  const segments = reader.segmentsInRange(fullRange);
+  const spans = reader.spansInRange(fullRange);
+  const out: KeptRegion[] = [];
+  for (const seg of segments) {
+    if (seg.approval === undefined) continue;
+    const range: RangeUs = { startUs: seg.startUs, endUs: seg.endUs };
+    out.push({
+      sourceKind: "segment",
+      sourceId: seg.id,
+      range,
+      regime: seg.regime,
+      kinematics: seg.kinematics,
+      beats: reader.beatsInRange(range),
+      unbeats: reader.unbeatsInRange(range),
+      sounds: reader.soundsInRange(range),
+      boundaries: reader.boundariesInRange(range),
+    });
+  }
+  for (const sp of spans) {
+    if (sp.policy !== "keep" || sp.approval === undefined) continue;
+    const range: RangeUs = { startUs: sp.startUs, endUs: sp.endUs };
+    out.push({
+      sourceKind: "span",
+      sourceId: sp.id,
+      range,
+      beats: reader.beatsInRange(range),
+      unbeats: reader.unbeatsInRange(range),
+      sounds: reader.soundsInRange(range),
+      boundaries: reader.boundariesInRange(range),
+    });
+  }
+  return out;
 }
 
 function appendSegmentationConstraints(ir: ConstraintIR[], segments: readonly Segment[], spans: readonly Span[], boundaries: readonly Boundary[]): void {
@@ -35,7 +74,7 @@ function appendSoundConstraints(ir: ConstraintIR[], sounds: Iterable<Sound>): vo
       if (intent === undefined) continue;
       if (f === "occurrence" || f === "anchor") ir.push({ form: intent, variable: "offset", value: s.anchors[0]?.atUs ?? s.startUs, range: { startUs: s.startUs, endUs: s.startUs }, sourceId: s.id });
       else if (f === "span") ir.push({ form: intent, variable: "period", value: s.endUs - s.startUs, range: { startUs: s.startUs, endUs: s.endUs }, sourceId: s.id });
-      else ir.push({ form: intent, variable: "level", value: s.voiceGroupId ?? s.classId ?? "voice", range: { startUs: s.startUs, endUs: s.endUs }, sourceId: s.id });
+      else ir.push({ form: intent, variable: "level", value: s.voiceGroupId ?? "voice", range: { startUs: s.startUs, endUs: s.endUs }, sourceId: s.id });
     }
   }
 }

@@ -1,12 +1,14 @@
 import { advanceLayerRevisions, findSegment, getEntityRevision, isOfferStale, isOfferSuppressed } from "../signals/store.ts";
 import {
   type AudioBinding, type Beat, type BeatId, type Boundary, type BoundaryId, type ChallengeAuthorization,
-  type ConstraintIntent, type DeltaOp, type JournalEntry, KernelError, type KernelState, type LayerName, type Offer,
-  type OfferId, type OfferPreview, type OfferScope, type OfferValidationCode, type OfferValidationResult,
-  type Provenance, type ProvenanceKind, type PublishedOfferRecord, type RejectedSuppression, type Revision,
-  type Segment, type SegmentId, type Sound, type SoundClass, type SoundClassId, type SoundFacet, type SoundId,
-  type Span, type SpanId, type StateDelta, type TraceTransaction, type TransitionOriginContext, type TxId,
-  type Unbeat, type UnbeatId, entityId, revision, txId, us,
+  type ConstraintIntent, type DeltaOp, type EntityDiff, type JournalEntry, KernelError, type KernelErrorCode,
+  type KernelState, type LayerName, type Offer, type OfferGroup, type OfferId, type OfferPreview,
+  type OfferProposal, type OfferProposalId, type OfferScope, type OfferValidationCode,
+  type OfferValidationResult, type Provenance, type ProvenanceKind, type PublishedOfferRecord,
+  type RangeUs, type RecentEdit, type RejectedSuppression, type Revision, type Segment, type SegmentId,
+  type Sound, type SoundFacet, type SoundId, type Span, type SpanId, type StateDelta,
+  type TraceTransaction, type TransitionOriginContext, type TxId, type Unbeat, type UnbeatId, type Us,
+  entityId, rangeUs, revision, txId, us,
 } from "../types/index.ts";
 import { hasChallengeAuth, projectInterval, sameAnchors, verifyTransitionLaws } from "./laws.ts";
 
@@ -32,8 +34,7 @@ export function semanticEqual(a: unknown, b: unknown): boolean {
   if (Object.is(a, b)) return true;
   if (typeof a !== "object" || a === null || typeof b !== "object" || b === null) return false;
   if (Array.isArray(a) || Array.isArray(b)) return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((x, i) => semanticEqual(x, b[i]));
-  const [ao, bo] = [a as Record<string, unknown>, b as Record<string, unknown>];
-  for (const k of new Set([...Object.keys(ao), ...Object.keys(bo)])) if (!IGNORED_REV_KEYS.has(k) && !semanticEqual(ao[k], bo[k])) return false;
+  for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) if (!IGNORED_REV_KEYS.has(k) && !semanticEqual(Reflect.get(a, k), Reflect.get(b, k))) return false;
   return true;
 }
 
@@ -42,9 +43,9 @@ export function createInitialKernelState(audio: AudioBinding, opts?: { readonly 
   const rootId = opts?.rootSegmentId ?? entityId("segment", "e1");
   const z = revision(0);
   return {
-    audio, beats: new Map(), unbeats: new Map(), sounds: new Map(), soundClasses: new Map(), boundaries: new Map(),
+    audio, beats: new Map(), unbeats: new Map(), sounds: new Map(), boundaries: new Map(),
     segments: [{ id: rootId, startUs: us(0), endUs: audio.durationUs, regime: "auto", kinematics: "unknown", revision: revision(1) }],
-    spans: new Map(), offers: new Map(), suppressedRejections: [], trace: [], journal: [],
+    spans: new Map(), offers: new Map(), offerProposals: new Map(), suppressedRejections: [], trace: [], journal: [],
     retractedTxIds: new Set(), orphanedTxIds: new Set(), undoStack: [], redoStack: [], retiredIds: new Set(),
     layerRevisions: { sounds: z, segmentation: z, pulse: z, offers: z },
     nextRevision: revision(2), nextTxId: txId(1), nextEntityCounter: bumpEntityCounter(1, rootId),
@@ -53,8 +54,7 @@ export function createInitialKernelState(audio: AudioBinding, opts?: { readonly 
 
 export const activeEntityExists = (s: KernelState, id: string): boolean =>
   s.beats.has(id as BeatId) || s.unbeats.has(id as UnbeatId) || s.sounds.has(id as SoundId) ||
-  s.soundClasses.has(id as SoundClassId) || s.boundaries.has(id as BoundaryId) ||
-  s.segments.some((g) => g.id === id) || s.spans.has(id as SpanId);
+  s.boundaries.has(id as BoundaryId) || s.segments.some((g) => g.id === id) || s.spans.has(id as SpanId);
 
 function makeProvenance(context: TransitionOriginContext, commitTxId: TxId, provKind?: ProvenanceKind): Provenance {
   if (context.kind === "offer") {
@@ -65,7 +65,7 @@ function makeProvenance(context: TransitionOriginContext, commitTxId: TxId, prov
 }
 
 function applySingleDelta(before: KernelState, delta: StateDelta, context: TransitionOriginContext, commitTxId: TxId): { state: KernelState; dirtyLayers: ReadonlySet<LayerName> } {
-  let [beats, unbeats, sounds, soundClasses] = [before.beats, before.unbeats, before.sounds, before.soundClasses];
+  let [beats, unbeats, sounds] = [before.beats, before.unbeats, before.sounds];
   let [boundaries, segments, spans, retired] = [before.boundaries, before.segments, before.spans, before.retiredIds];
   let nextRev = before.nextRevision as number;
   const dirty = new Set<LayerName>();
@@ -73,7 +73,6 @@ function applySingleDelta(before: KernelState, delta: StateDelta, context: Trans
   const mutBeats = () => (beats === before.beats ? (beats = new Map(before.beats)) : (beats as Map<BeatId, Beat>));
   const mutUnbeats = () => (unbeats === before.unbeats ? (unbeats = new Map(before.unbeats)) : (unbeats as Map<UnbeatId, Unbeat>));
   const mutSounds = () => (sounds === before.sounds ? (sounds = new Map(before.sounds)) : (sounds as Map<SoundId, Sound>));
-  const mutClasses = () => (soundClasses === before.soundClasses ? (soundClasses = new Map(before.soundClasses)) : (soundClasses as Map<SoundClassId, SoundClass>));
   const mutBoundaries = () => (boundaries === before.boundaries ? (boundaries = new Map(before.boundaries)) : (boundaries as Map<BoundaryId, Boundary>));
   const mutSegments = () => (segments === before.segments ? (segments = [...before.segments]) : (segments as Segment[]));
   const mutSpans = () => (spans === before.spans ? (spans = new Map(before.spans)) : (spans as Map<SpanId, Span>));
@@ -83,9 +82,9 @@ function applySingleDelta(before: KernelState, delta: StateDelta, context: Trans
   for (const op of delta.ops) {
     switch (op.kind) {
       case "reset_entities": {
-        for (const m of [beats, unbeats, sounds, soundClasses, boundaries, spans]) for (const k of m.keys()) mutRetired().add(k);
+        for (const m of [beats, unbeats, sounds, boundaries, spans]) for (const k of m.keys()) mutRetired().add(k);
         for (const g of segments) mutRetired().add(g.id);
-        [beats, unbeats, sounds, soundClasses, boundaries, spans] = [new Map(), new Map(), new Map(), new Map(), new Map(), new Map()];
+        [beats, unbeats, sounds, boundaries, spans] = [new Map(), new Map(), new Map(), new Map(), new Map()];
         segments = [{ id: op.rootSegmentId, startUs: us(0), endUs: before.audio.durationUs, regime: "auto", kinematics: "unknown", revision: allocRev() }];
         dirty.add("sounds"); dirty.add("segmentation"); dirty.add("pulse");
         break;
@@ -124,7 +123,8 @@ function applySingleDelta(before: KernelState, delta: StateDelta, context: Trans
       }
       case "upsert_sound": {
         const prev = sounds.get(op.id);
-        const [chars, vg, cid] = [op.characteristics ?? prev?.characteristics, op.voiceGroupId ?? prev?.voiceGroupId, op.classId ?? prev?.classId];
+        const chars = op.characteristics === null ? undefined : (op.characteristics ?? prev?.characteristics);
+        const vg = op.voiceGroupId === null ? undefined : (op.voiceGroupId ?? prev?.voiceGroupId);
         const nextIntents: Partial<Record<SoundFacet, ConstraintIntent>> = { ...(prev?.intents ?? {}) };
         if (op.facetIntents !== undefined) {
           for (const f of ALL_FACETS) {
@@ -136,7 +136,7 @@ function applySingleDelta(before: KernelState, delta: StateDelta, context: Trans
           id: op.id, startUs: op.startUs, endUs: op.endUs, endKind: nextIntents.span !== undefined && op.endKind === "estimated" ? "observed" : op.endKind,
           provenance: makeProvenance(context, commitTxId, op.provenanceKind), anchors: op.anchors, revision: allocRev(),
           ...(chars !== undefined ? { characteristics: chars } : {}), ...(vg !== undefined ? { voiceGroupId: vg } : {}),
-          ...(cid !== undefined ? { classId: cid } : {}), ...(Object.keys(nextIntents).length > 0 ? { intents: nextIntents } : {}),
+          ...(Object.keys(nextIntents).length > 0 ? { intents: nextIntents } : {}),
         });
         dirty.add("sounds");
         break;
@@ -144,11 +144,6 @@ function applySingleDelta(before: KernelState, delta: StateDelta, context: Trans
       case "remove_sound": {
         if (!sounds.has(op.id)) throw new KernelError("MISSING_ENTITY", `Missing sound ${op.id}`);
         mutSounds().delete(op.id); mutRetired().add(op.id); dirty.add("sounds");
-        break;
-      }
-      case "upsert_sound_class": {
-        mutClasses().set(op.id, { id: op.id, provenance: makeProvenance(context, commitTxId, op.provenanceKind), revision: allocRev(), ...(op.label !== undefined ? { label: op.label } : {}) });
-        dirty.add("sounds");
         break;
       }
       case "place_boundary": {
@@ -254,7 +249,7 @@ function applySingleDelta(before: KernelState, delta: StateDelta, context: Trans
     }
   }
 
-  let candidate: KernelState = { ...before, beats, unbeats, sounds, soundClasses, boundaries, segments, spans, retiredIds: retired, nextRevision: revision(nextRev) };
+  let candidate: KernelState = { ...before, beats, unbeats, sounds, boundaries, segments, spans, retiredIds: retired, nextRevision: revision(nextRev) };
   if (context.kind === "offer") {
     for (const seg of before.segments) {
       if (seg.approval && hasChallengeAuth(context.challenges, context.authorizations, "reopen_keep", seg.id)) {
@@ -386,11 +381,12 @@ export function cascadeInvalidations(offers: Map<OfferId, Offer>, seedIds: Itera
   }
 }
 
-export function resolveOfferChain(
-  state: KernelState, offerId: OfferId,
-): { readonly ok: true; readonly chain: readonly Offer[] } | { readonly ok: false; readonly code: OfferValidationCode; readonly message: string } {
-  const target = state.offers.get(offerId);
-  if (target === undefined) return { ok: false, code: "INVALID_OFFER", message: `Unknown offer ${offerId}` };
+export function resolveOfferBatch(
+  state: KernelState,
+  offerIds: readonly OfferId[],
+): { readonly ok: true; readonly targetOfferIds: readonly OfferId[]; readonly chain: readonly Offer[] } | { readonly ok: false; readonly code: OfferValidationCode; readonly message: string } {
+  if (offerIds.length === 0) return { ok: false, code: "INVALID_OFFER", message: "Offer batch must be non-empty" };
+  const targetOfferIds = Array.from(new Set(offerIds));
   const ordered: Offer[] = [];
   const [seen, visiting] = [new Set<OfferId>(), new Set<OfferId>()];
 
@@ -408,31 +404,55 @@ export function resolveOfferChain(
     return null;
   };
 
-  for (const d of target.dependsOn) { const err = visitPrereq(d); if (err !== null) return { ok: false, ...err }; }
-  if (target.status !== "pending") return { ok: false, code: "INVALID_OFFER", message: `Offer ${offerId} is ${target.status}` };
-  if (isOfferStale(target, state)) return { ok: false, code: "STALE_OFFER", message: "Stale offer" };
-  if (isOfferSuppressed(target.delta.ops, state)) return { ok: false, code: "SUPPRESSED_OFFER", message: "Suppressed offer" };
-  ordered.push(target);
-  return { ok: true, chain: ordered };
+  for (const targetId of targetOfferIds) {
+    const target = state.offers.get(targetId);
+    if (target === undefined) return { ok: false, code: "INVALID_OFFER", message: `Unknown offer ${targetId}` };
+    if (target.status !== "pending") return { ok: false, code: "INVALID_OFFER", message: `Offer ${targetId} is ${target.status}` };
+    for (const d of target.dependsOn) { const err = visitPrereq(d); if (err !== null) return { ok: false, ...err }; }
+    if (isOfferStale(target, state)) return { ok: false, code: "STALE_OFFER", message: `Stale offer ${targetId}` };
+    if (isOfferSuppressed(target.delta.ops, state)) return { ok: false, code: "SUPPRESSED_OFFER", message: `Suppressed offer ${targetId}` };
+    if (!seen.has(targetId)) { seen.add(targetId); ordered.push(target); }
+  }
+
+  for (let i = 0; i < ordered.length; i++) {
+    const a = ordered[i]!;
+    for (let j = i + 1; j < ordered.length; j++) {
+      const b = ordered[j]!;
+      if (transitiveDependsOn(state.offers, a.id, b.id) || transitiveDependsOn(state.offers, b.id, a.id)) continue;
+      if (a.conflictsWith.includes(b.id) || b.conflictsWith.includes(a.id) || deltasConflict(state, a.delta, b.delta)) {
+        return { ok: false, code: "CONFLICTING_OFFERS", message: `Conflicting offers in batch: ${a.id} and ${b.id}` };
+      }
+    }
+  }
+
+  return { ok: true, targetOfferIds, chain: ordered };
 }
 
-function buildChainContext(chain: readonly Offer[], authorizations: readonly ChallengeAuthorization[]): { delta: StateDelta; context: TransitionOriginContext } {
-  const last = chain[chain.length - 1]!;
-  if (chain.length === 1) return { delta: last.delta, context: { kind: "offer", offerId: last.id, scope: last.scope.kind, challenges: last.challenges, authorizations } };
+function buildBatchContext(chain: readonly Offer[], primaryOfferId: OfferId, authorizations: readonly ChallengeAuthorization[]): { delta: StateDelta; context: TransitionOriginContext } {
+  const primary = chain.find((o) => o.id === primaryOfferId) ?? chain[0]!;
   return {
     delta: { ops: chain.flatMap((o) => o.delta.ops) },
-    context: { kind: "offer", offerId: last.id, scope: last.scope.kind, challenges: chain.flatMap((o) => o.challenges), authorizations, steps: chain.map((o) => ({ offerId: o.id, scope: o.scope.kind, delta: o.delta, challenges: o.challenges })) },
+    context: {
+      kind: "offer",
+      offerId: primary.id,
+      scope: primary.scope.kind,
+      challenges: chain.flatMap((o) => o.challenges),
+      authorizations,
+      steps: chain.map((o) => ({ offerId: o.id, scope: o.scope.kind, delta: o.delta, challenges: o.challenges })),
+    },
   };
 }
 
-export function validateOfferInState(state: KernelState, offer: Offer, authorizations: readonly ChallengeAuthorization[] = []): OfferValidationResult {
-  const resolved = state.offers.get(offer.id) === offer ? resolveOfferChain(state, offer.id) : null;
-  if (resolved !== null && !resolved.ok) return { valid: false, stale: resolved.code === "STALE_OFFER", suppressed: resolved.code === "SUPPRESSED_OFFER", code: resolved.code, message: resolved.message };
-  if (resolved === null) {
-    if (isOfferStale(offer, state)) return { valid: false, stale: true, suppressed: false, code: "STALE_OFFER", message: "Stale offer" };
-    if (isOfferSuppressed(offer.delta.ops, state)) return { valid: false, stale: false, suppressed: true, code: "SUPPRESSED_OFFER", message: "Suppressed offer" };
+export function validateOffersInState(
+  state: KernelState,
+  offerIds: readonly OfferId[],
+  authorizations: readonly ChallengeAuthorization[] = [],
+): OfferValidationResult {
+  const resolved = resolveOfferBatch(state, offerIds);
+  if (!resolved.ok) {
+    return { valid: false, stale: resolved.code === "STALE_OFFER", suppressed: resolved.code === "SUPPRESSED_OFFER", code: resolved.code, message: resolved.message };
   }
-  const { delta, context } = buildChainContext(resolved !== null ? resolved.chain : [offer], authorizations);
+  const { delta, context } = buildBatchContext(resolved.chain, resolved.targetOfferIds[0]!, authorizations);
   try {
     applyDelta(state, delta, context, state.nextTxId);
     return { valid: true, stale: false, suppressed: false };
@@ -453,29 +473,35 @@ function collectTouchedObserveIds(before: KernelState, after: KernelState): read
   for (const s of before.sounds.values()) {
     if (!s.intents) continue;
     const ns = after.sounds.get(s.id);
-    if (ALL_FACETS.some((f) => s.intents?.[f] === "observe" && (!ns || ns.intents?.[f] !== "observe" || (f === "occurrence" || f === "anchor" ? ns.startUs !== s.startUs || !sameAnchors(ns.anchors, s.anchors) : f === "voice" ? ns.voiceGroupId !== s.voiceGroupId || ns.classId !== s.classId : ns.endUs !== s.endUs || ns.endKind !== s.endKind)))) out.push(s.id);
+    if (ALL_FACETS.some((f) => s.intents?.[f] === "observe" && (!ns || ns.intents?.[f] !== "observe" || (f === "occurrence" || f === "anchor" ? ns.startUs !== s.startUs || !sameAnchors(ns.anchors, s.anchors) : f === "voice" ? ns.voiceGroupId !== s.voiceGroupId : ns.endUs !== s.endUs || ns.endKind !== s.endKind)))) out.push(s.id);
   }
   return out;
 }
 
-export function previewOfferInState(state: KernelState, offer: Offer, authorizations: readonly ChallengeAuthorization[] = []): OfferPreview {
-  const resolved = state.offers.get(offer.id) === offer ? resolveOfferChain(state, offer.id) : { ok: true as const, chain: [offer] };
-  const includedOfferIds = resolved.ok ? resolved.chain.map((o) => o.id) : [offer.id];
-  const validation = validateOfferInState(state, offer, authorizations);
+export function previewOffersInState(
+  state: KernelState,
+  offerIds: readonly OfferId[],
+  authorizations: readonly ChallengeAuthorization[] = [],
+): OfferPreview {
+  const targetOfferIds = Array.from(new Set(offerIds));
+  for (const oid of targetOfferIds) if (!state.offers.has(oid)) throw new KernelError("MISSING_ENTITY", `Missing offer ${oid}`);
+  const resolved = resolveOfferBatch(state, targetOfferIds);
+  const includedOfferIds = resolved.ok ? resolved.chain.map((o) => o.id) : targetOfferIds;
+  const validation = validateOffersInState(state, targetOfferIds, authorizations);
   if (!validation.valid || !resolved.ok) {
     return {
-      offerId: offer.id, includedOfferIds, validation, addedIds: [], updatedIds: [], removedIds: [], touchedObserveIds: [],
+      targetOfferIds, includedOfferIds, validation, addedIds: [], updatedIds: [], removedIds: [], touchedObserveIds: [],
       afterBeats: Array.from(state.beats.values()), afterUnbeats: Array.from(state.unbeats.values()),
       afterSounds: Array.from(state.sounds.values()), afterBoundaries: Array.from(state.boundaries.values()),
       afterSegments: state.segments, afterSpans: Array.from(state.spans.values()),
     };
   }
-  const { delta, context } = buildChainContext(resolved.chain, authorizations);
+  const { delta, context } = buildBatchContext(resolved.chain, resolved.targetOfferIds[0]!, authorizations);
   const { state: after } = applyDelta(state, delta, context, state.nextTxId);
-  const keysOf = (s: KernelState) => new Set<string>([...s.beats.keys(), ...s.unbeats.keys(), ...s.sounds.keys(), ...s.soundClasses.keys(), ...s.boundaries.keys(), ...s.segments.map((g) => g.id), ...s.spans.keys()]);
+  const keysOf = (s: KernelState) => new Set<string>([...s.beats.keys(), ...s.unbeats.keys(), ...s.sounds.keys(), ...s.boundaries.keys(), ...s.segments.map((g) => g.id), ...s.spans.keys()]);
   const [bIds, aIds] = [keysOf(state), keysOf(after)];
   return {
-    offerId: offer.id, includedOfferIds, validation,
+    targetOfferIds, includedOfferIds, validation,
     addedIds: Array.from(aIds).filter((id) => !bIds.has(id)),
     updatedIds: Array.from(aIds).filter((id) => bIds.has(id) && getEntityRevision(after, id) !== getEntityRevision(state, id)),
     removedIds: Array.from(bIds).filter((id) => !aIds.has(id)),
@@ -486,16 +512,81 @@ export function previewOfferInState(state: KernelState, offer: Offer, authorizat
   };
 }
 
-export function applyPublishOffersRecords(state: KernelState, records: readonly PublishedOfferRecord[], nextCounter?: number): { state: KernelState; published: readonly Offer[] } {
+function collectGroupLeafOffers(group: OfferGroup): readonly OfferId[] {
+  return [...group.offerIds, ...(group.groups ?? []).flatMap(collectGroupLeafOffers)];
+}
+
+function collectProposalLeafOffers(proposal: OfferProposal): readonly OfferId[] {
+  return [...proposal.offerIds, ...proposal.groups.flatMap(collectGroupLeafOffers)];
+}
+
+function collectGroupIdsIntoSet(groups: readonly OfferGroup[], into: Set<string>): void {
+  for (const g of groups) {
+    into.add(g.id);
+    if (g.groups !== undefined) collectGroupIdsIntoSet(g.groups, into);
+  }
+}
+
+export function applyPublishOffersRecords(
+  state: KernelState,
+  records: readonly PublishedOfferRecord[],
+  proposals?: readonly OfferProposal[],
+  nextCounter?: number,
+): { state: KernelState; published: readonly Offer[]; publishedProposals: readonly OfferProposal[] } {
   let counter = nextCounter ?? state.nextEntityCounter;
+  const usedIds = new Set<string>([
+    ...state.beats.keys(), ...state.unbeats.keys(), ...state.sounds.keys(), ...state.boundaries.keys(),
+    ...state.segments.map((g) => g.id), ...state.spans.keys(), ...state.retiredIds,
+    ...state.offers.keys(), ...state.offerProposals.keys(),
+  ]);
+  const claimedOfferIds = new Set<OfferId>();
+  for (const existingProp of state.offerProposals.values()) {
+    collectGroupIdsIntoSet(existingProp.groups, usedIds);
+    for (const oid of collectProposalLeafOffers(existingProp)) claimedOfferIds.add(oid);
+  }
+
   const nextOffers = new Map<OfferId, Offer>(state.offers);
+  const nextProposals = new Map<OfferProposalId, OfferProposal>(state.offerProposals);
   const publishedIds: OfferId[] = [];
+  const publishedProposals: OfferProposal[] = [];
+
   for (const rec of records) {
+    if (usedIds.has(rec.id)) throw new KernelError(state.retiredIds.has(rec.id) ? "RETIRED_ID_REUSE" : "DUPLICATE_ID", `Duplicate or retired offer ID ${rec.id}`);
+    usedIds.add(rec.id);
     counter = bumpCounterForOps(bumpEntityCounter(counter, rec.id), rec.delta.ops);
-    if (nextOffers.has(rec.id)) throw new KernelError("DUPLICATE_ID", `Duplicate offer ID ${rec.id}`);
     nextOffers.set(rec.id, { ...rec, status: "pending" });
     publishedIds.push(rec.id);
   }
+
+  for (const prop of proposals ?? []) {
+    if (usedIds.has(prop.id)) throw new KernelError(state.retiredIds.has(prop.id) ? "RETIRED_ID_REUSE" : "DUPLICATE_ID", `Duplicate or retired proposal ID ${prop.id}`);
+    usedIds.add(prop.id);
+    counter = bumpEntityCounter(counter, prop.id);
+    const seenInProp = new Set<OfferId>();
+    const claimOffer = (oid: OfferId, ownerLabel: string): void => {
+      if (!nextOffers.has(oid)) throw new KernelError("INVALID_OPERATION", `${ownerLabel} references unknown offer ${oid}`);
+      if (seenInProp.has(oid)) throw new KernelError("INVALID_OPERATION", `Offer ${oid} duplicated inside proposal ${prop.id}`);
+      if (claimedOfferIds.has(oid)) throw new KernelError("INVALID_OPERATION", `Offer ${oid} claimed by multiple proposals`);
+      seenInProp.add(oid);
+      claimedOfferIds.add(oid);
+    };
+    for (const oid of prop.offerIds) claimOffer(oid, `Proposal ${prop.id}`);
+
+    const visitGroup = (grp: OfferGroup, pathSet: Set<OfferGroup>): void => {
+      if (pathSet.has(grp)) throw new KernelError("INVALID_OPERATION", `Cycle in OfferGroup tree at ${grp.id}`);
+      if (usedIds.has(grp.id)) throw new KernelError(state.retiredIds.has(grp.id) ? "RETIRED_ID_REUSE" : "DUPLICATE_ID", `Duplicate or retired group ID ${grp.id}`);
+      usedIds.add(grp.id);
+      counter = bumpEntityCounter(counter, grp.id);
+      for (const oid of grp.offerIds) claimOffer(oid, `Group ${grp.id}`);
+      pathSet.add(grp);
+      for (const child of grp.groups ?? []) visitGroup(child, pathSet);
+      pathSet.delete(grp);
+    };
+    for (const grp of prop.groups) visitGroup(grp, new Set());
+    nextProposals.set(prop.id, prop);
+    publishedProposals.push(prop);
+  }
+
   verifyOfferDag(nextOffers);
 
   for (const oid of publishedIds) {
@@ -505,18 +596,78 @@ export function applyPublishOffersRecords(state: KernelState, records: readonly 
       if (prev && prev.status === "pending") nextOffers.set(supId, { ...prev, status: "superseded", resolvedByOfferId: oid });
     }
   }
+
+  for (const prop of publishedProposals) {
+    const resolverId = collectProposalLeafOffers(prop)[0];
+    for (const supPropId of prop.supersedesProposals ?? []) {
+      if (supPropId === prop.id) throw new KernelError("INVALID_OPERATION", `Proposal ${prop.id} cannot supersede itself`);
+      const oldProp = nextProposals.get(supPropId);
+      if (oldProp !== undefined) {
+        for (const oldOid of collectProposalLeafOffers(oldProp)) {
+          const prev = nextOffers.get(oldOid);
+          if (prev?.status === "pending") {
+            nextOffers.set(oldOid, { ...prev, status: "superseded", ...(resolverId !== undefined ? { resolvedByOfferId: resolverId } : {}) });
+          }
+        }
+      }
+    }
+  }
+
   const addConflictPair = (aId: OfferId, bId: OfferId): void => {
     const [ao, bo] = [nextOffers.get(aId), nextOffers.get(bId)];
     if (!ao || !bo) return;
     if (!ao.conflictsWith.includes(bId)) nextOffers.set(aId, { ...ao, conflictsWith: [...ao.conflictsWith, bId] });
     if (!bo.conflictsWith.includes(aId)) nextOffers.set(bId, { ...bo, conflictsWith: [...bo.conflictsWith, aId] });
   };
+
   for (const oid of publishedIds) {
     for (const cid of nextOffers.get(oid)!.conflictsWith) {
-      if (cid === oid || transitiveDependsOn(nextOffers, oid, cid) || transitiveDependsOn(nextOffers, cid, oid)) throw new KernelError("INVALID_OPERATION", `Invalid conflict declaration between ${oid} and ${cid}`);
+      if (cid === oid || transitiveDependsOn(nextOffers, oid, cid) || transitiveDependsOn(nextOffers, cid, oid)) {
+        throw new KernelError("INVALID_OPERATION", `Invalid conflict declaration between ${oid} and ${cid}`);
+      }
       addConflictPair(oid, cid);
     }
   }
+
+  const compileSiblingGroupConflicts = (groups: readonly OfferGroup[]): void => {
+    for (let i = 0; i < groups.length; i++) {
+      const ga = groups[i]!;
+      compileSiblingGroupConflicts(ga.groups ?? []);
+      if (ga.alternativeGroup === undefined || ga.alternativeGroup.length === 0) continue;
+      const leavesA = collectGroupLeafOffers(ga);
+      for (let j = i + 1; j < groups.length; j++) {
+        const gb = groups[j]!;
+        if (gb.alternativeGroup !== ga.alternativeGroup) continue;
+        const leavesB = collectGroupLeafOffers(gb);
+        for (const aId of leavesA) {
+          for (const bId of leavesB) {
+            if (aId === bId || nextOffers.get(aId)?.status !== "pending" || nextOffers.get(bId)?.status !== "pending") continue;
+            if (transitiveDependsOn(nextOffers, aId, bId) || transitiveDependsOn(nextOffers, bId, aId)) continue;
+            addConflictPair(aId, bId);
+          }
+        }
+      }
+    }
+  };
+  for (const prop of publishedProposals) compileSiblingGroupConflicts(prop.groups);
+
+  const allProposals = Array.from(nextProposals.values());
+  for (const prop of publishedProposals) {
+    if (prop.alternativeGroup === undefined || prop.alternativeGroup.length === 0) continue;
+    const leavesA = collectProposalLeafOffers(prop);
+    for (const peerProp of allProposals) {
+      if (peerProp.id === prop.id || peerProp.alternativeGroup !== prop.alternativeGroup) continue;
+      const leavesB = collectProposalLeafOffers(peerProp);
+      for (const aId of leavesA) {
+        for (const bId of leavesB) {
+          if (aId === bId || nextOffers.get(aId)?.status !== "pending" || nextOffers.get(bId)?.status !== "pending") continue;
+          if (transitiveDependsOn(nextOffers, aId, bId) || transitiveDependsOn(nextOffers, bId, aId)) continue;
+          addConflictPair(aId, bId);
+        }
+      }
+    }
+  }
+
   const pendingOffers = Array.from(nextOffers.values()).filter((x) => x.status === "pending");
   for (const oid of publishedIds) {
     const cur = nextOffers.get(oid)!;
@@ -527,10 +678,24 @@ export function applyPublishOffersRecords(state: KernelState, records: readonly 
       if (sameAlt || deltasConflict(state, cur.delta, peer.delta)) addConflictPair(oid, peer.id);
     }
   }
+
   const finalRecords: PublishedOfferRecord[] = publishedIds.map((id) => { const { status: _s, resolvedByOfferId: _r, ...rec } = nextOffers.get(id)!; return rec; });
+  const journalEntry: JournalEntry = {
+    kind: "publish_offers",
+    offers: finalRecords,
+    ...(publishedProposals.length > 0 ? { proposals: publishedProposals } : {}),
+  };
   return {
     published: publishedIds.map((id) => nextOffers.get(id)!),
-    state: { ...state, offers: nextOffers, journal: [...state.journal, { kind: "publish_offers", offers: finalRecords }], layerRevisions: advanceLayerRevisions(state.layerRevisions, ["offers"]), nextEntityCounter: counter },
+    publishedProposals,
+    state: {
+      ...state,
+      offers: nextOffers,
+      offerProposals: publishedProposals.length > 0 ? nextProposals : state.offerProposals,
+      journal: [...state.journal, journalEntry],
+      layerRevisions: advanceLayerRevisions(state.layerRevisions, ["offers"]),
+      nextEntityCounter: counter,
+    },
   };
 }
 
@@ -550,22 +715,37 @@ function applyAcceptedOfferStatuses(offers: Map<OfferId, Offer>, acceptedIds: re
   if (invalidatedSeeds.length > 0) cascadeInvalidations(offers, invalidatedSeeds, primaryOfferId);
 }
 
-export function applyAcceptOfferInState(state: KernelState, offerId: OfferId, authorizations: readonly ChallengeAuthorization[] = []): { state: KernelState; txId: TxId; acceptedOfferIds: readonly OfferId[] } {
-  const offer = state.offers.get(offerId);
-  if (offer === undefined) throw new KernelError("MISSING_ENTITY", `Missing offer ${offerId}`);
-  if (offer.status !== "pending") throw new KernelError("INVALID_OFFER_STATE", `Offer ${offerId} is ${offer.status}`);
-  const resolved = resolveOfferChain(state, offerId);
-  if (!resolved.ok) throw new KernelError(resolved.code === "STALE_OFFER" || resolved.code === "SUPPRESSED_OFFER" || resolved.code === "BLOCKED_BY_DEPENDENCY" ? resolved.code : "INVALID_OPERATION", resolved.message);
-  const val = validateOfferInState(state, offer, authorizations);
-  if (!val.valid) throw new KernelError(val.code === "STALE_OFFER" || val.code === "SUPPRESSED_OFFER" || val.code === "BLOCKED_BY_DEPENDENCY" || val.code === "PROTECTED_CLAMP" || val.code === "PROTECTED_KEEP" ? val.code : "INVALID_OPERATION", val.message ?? "Offer rejected");
+const validationCodeToError = (code?: OfferValidationCode): KernelErrorCode =>
+  code === "STALE_OFFER" || code === "SUPPRESSED_OFFER" || code === "BLOCKED_BY_DEPENDENCY" ||
+  code === "CONFLICTING_OFFERS" || code === "PROTECTED_CLAMP" || code === "PROTECTED_KEEP"
+    ? code
+    : "INVALID_OPERATION";
+
+export function applyAcceptOffersInState(
+  state: KernelState,
+  offerIds: readonly OfferId[],
+  authorizations: readonly ChallengeAuthorization[] = [],
+): { state: KernelState; txId: TxId; acceptedOfferIds: readonly OfferId[] } {
+  if (offerIds.length === 0) throw new KernelError("INVALID_OPERATION", "acceptOffers requires at least one offer ID");
+  const targetOfferIds = Array.from(new Set(offerIds));
+  for (const oid of targetOfferIds) {
+    const offer = state.offers.get(oid);
+    if (offer === undefined) throw new KernelError("MISSING_ENTITY", `Missing offer ${oid}`);
+    if (offer.status !== "pending") throw new KernelError("INVALID_OFFER_STATE", `Offer ${oid} is ${offer.status}`);
+  }
+  const resolved = resolveOfferBatch(state, targetOfferIds);
+  if (!resolved.ok) throw new KernelError(validationCodeToError(resolved.code), resolved.message);
+  const val = validateOffersInState(state, targetOfferIds, authorizations);
+  if (!val.valid) throw new KernelError(validationCodeToError(val.code), val.message ?? "Offer batch rejected");
 
   const chain = resolved.chain;
-  const { delta, context } = buildChainContext(chain, authorizations);
+  const primaryId = targetOfferIds[0]!;
+  const { delta, context } = buildBatchContext(chain, primaryId, authorizations);
   const [createdSet, prereqSet] = [new Set<string>(), new Set<string>()];
   for (const step of chain) {
     for (const [k, r] of Object.entries(step.readStamp.entities)) if (r > 0 && !createdSet.has(k)) prereqSet.add(k);
     for (const op of step.delta.ops) {
-      if ((op.kind === "upsert_beat" || op.kind === "upsert_unbeat" || op.kind === "upsert_sound" || op.kind === "upsert_sound_class" || op.kind === "upsert_span") && !activeEntityExists(state, op.id)) createdSet.add(op.id);
+      if ((op.kind === "upsert_beat" || op.kind === "upsert_unbeat" || op.kind === "upsert_sound" || op.kind === "upsert_span") && !activeEntityExists(state, op.id)) createdSet.add(op.id);
       else if (op.kind === "place_boundary") { createdSet.add(op.id); createdSet.add(op.leftSegmentId); createdSet.add(op.rightSegmentId); }
       else if (op.kind === "remove_boundary") createdSet.add(op.mergedSegmentId);
     }
@@ -573,27 +753,44 @@ export function applyAcceptOfferInState(state: KernelState, offerId: OfferId, au
   let counter = state.nextEntityCounter;
   for (const cid of createdSet) counter = bumpEntityCounter(counter, cid);
   const acceptedOfferIds = chain.map((o) => o.id);
-  const { state: committed, txId: tid, tx, noOp } = commitTransaction(state, `acceptOffer:${offerId}`, delta, context, Array.from(prereqSet), Array.from(createdSet), counter);
+  const label = targetOfferIds.length === 1 ? `acceptOffer:${primaryId}` : `acceptOffers:${targetOfferIds.join(",")}`;
+  const { state: committed, txId: tid, tx, noOp } = commitTransaction(state, label, delta, context, Array.from(prereqSet), Array.from(createdSet), counter);
   const nextOffers = new Map(committed.offers);
-  applyAcceptedOfferStatuses(nextOffers, acceptedOfferIds, offerId);
+  applyAcceptedOfferStatuses(nextOffers, acceptedOfferIds, primaryId);
   const finalState: KernelState = noOp
     ? { ...committed, offers: nextOffers, trace: [...state.trace, tx], journal: [...state.journal, { kind: "tx", tx }], undoStack: [...state.undoStack, tid], redoStack: [], layerRevisions: advanceLayerRevisions(state.layerRevisions, ["offers"]), nextTxId: txId(tid + 1), nextEntityCounter: counter }
     : { ...committed, offers: nextOffers };
   return { state: finalState, txId: tid, acceptedOfferIds };
 }
 
-export function applyRejectOfferInState(state: KernelState, offerId: OfferId): KernelState {
-  const offer = state.offers.get(offerId);
-  if (offer === undefined) throw new KernelError("MISSING_ENTITY", `Missing offer ${offerId}`);
-  if (offer.status !== "pending") throw new KernelError("INVALID_OFFER_STATE", `Offer ${offerId} is ${offer.status}`);
-  const nextOffers = new Map(state.offers).set(offerId, { ...offer, status: "rejected", resolvedByOfferId: offerId });
-  cascadeInvalidations(nextOffers, [offerId], offerId);
-  return { ...state, offers: nextOffers, suppressedRejections: [...state.suppressedRejections, { offerId, readStamp: offer.readStamp, ops: offer.delta.ops }], journal: [...state.journal, { kind: "reject_offer", offerId }], layerRevisions: advanceLayerRevisions(state.layerRevisions, ["offers"]) };
+export function applyRejectOffersInState(state: KernelState, offerIds: readonly OfferId[]): KernelState {
+  if (offerIds.length === 0) throw new KernelError("INVALID_OPERATION", "rejectOffers requires at least one offer ID");
+  const uniqueIds = Array.from(new Set(offerIds));
+  for (const oid of uniqueIds) {
+    const offer = state.offers.get(oid);
+    if (offer === undefined) throw new KernelError("MISSING_ENTITY", `Missing offer ${oid}`);
+    if (offer.status !== "pending") throw new KernelError("INVALID_OFFER_STATE", `Offer ${oid} is ${offer.status}`);
+  }
+  const nextOffers = new Map(state.offers);
+  const newRejections: RejectedSuppression[] = [];
+  for (const oid of uniqueIds) {
+    const offer = nextOffers.get(oid)!;
+    nextOffers.set(oid, { ...offer, status: "rejected", resolvedByOfferId: oid });
+    newRejections.push({ offerId: oid, readStamp: offer.readStamp, ops: offer.delta.ops });
+  }
+  cascadeInvalidations(nextOffers, uniqueIds, uniqueIds[0]!);
+  return {
+    ...state,
+    offers: nextOffers,
+    suppressedRejections: [...state.suppressedRejections, ...newRejections],
+    journal: [...state.journal, { kind: "reject_offers", offerIds: uniqueIds }],
+    layerRevisions: advanceLayerRevisions(state.layerRevisions, ["offers"]),
+  };
 }
 
 function replayWithRetractions(seedState: KernelState, currentState: KernelState, nextRetracted: ReadonlySet<TxId>, nextUndoStack: readonly TxId[], nextRedoStack: readonly TxId[], appendedEntry: JournalEntry): KernelState {
   let replay: KernelState = { ...seedState, nextRevision: seedState.nextRevision };
-  const [nextOrphaned, offers, rejections] = [new Set<TxId>(), new Map<OfferId, Offer>(), [] as RejectedSuppression[]];
+  const [nextOrphaned, offers, proposalsMap, rejections] = [new Set<TxId>(), new Map<OfferId, Offer>(), new Map<OfferProposalId, OfferProposal>(), [] as RejectedSuppression[]];
   const replayList = currentState.journal.length > 0 ? currentState.journal : currentState.trace.map((tx): JournalEntry => ({ kind: "tx", tx }));
 
   for (const item of replayList) {
@@ -603,9 +800,30 @@ function replayWithRetractions(seedState: KernelState, currentState: KernelState
         for (const supId of rec.supersedes) if (offers.get(supId)?.status === "pending") offers.set(supId, { ...offers.get(supId)!, status: "superseded", resolvedByOfferId: rec.id });
         for (const cid of rec.conflictsWith) { const peer = offers.get(cid); if (peer && !peer.conflictsWith.includes(rec.id)) offers.set(cid, { ...peer, conflictsWith: [...peer.conflictsWith, rec.id] }); }
       }
-    } else if (item.kind === "reject_offer") {
-      const target = offers.get(item.offerId);
-      if (target) { offers.set(item.offerId, { ...target, status: "rejected", resolvedByOfferId: item.offerId }); cascadeInvalidations(offers, [item.offerId], item.offerId); rejections.push({ offerId: item.offerId, readStamp: target.readStamp, ops: target.delta.ops }); }
+      for (const prop of item.proposals ?? []) {
+        proposalsMap.set(prop.id, prop);
+        const resolverId = collectProposalLeafOffers(prop)[0];
+        for (const supPropId of prop.supersedesProposals ?? []) {
+          const oldProp = proposalsMap.get(supPropId);
+          if (oldProp !== undefined) {
+            for (const oldOid of collectProposalLeafOffers(oldProp)) {
+              const prev = offers.get(oldOid);
+              if (prev?.status === "pending") offers.set(oldOid, { ...prev, status: "superseded", ...(resolverId !== undefined ? { resolvedByOfferId: resolverId } : {}) });
+            }
+          }
+        }
+      }
+    } else if (item.kind === "reject_offers") {
+      const validIds: OfferId[] = [];
+      for (const oid of item.offerIds) {
+        const target = offers.get(oid);
+        if (target) {
+          offers.set(oid, { ...target, status: "rejected", resolvedByOfferId: oid });
+          rejections.push({ offerId: oid, readStamp: target.readStamp, ops: target.delta.ops });
+          validIds.push(oid);
+        }
+      }
+      if (validIds.length > 0) cascadeInvalidations(offers, validIds, validIds[0]!);
     } else if (item.kind === "tx" && !nextRetracted.has(item.tx.txId)) {
       const tx = item.tx;
       const stepIds = tx.context.kind === "offer" ? (tx.context.steps?.map((s) => s.offerId) ?? [tx.context.offerId]) : [];
@@ -633,11 +851,9 @@ function replayWithRetractions(seedState: KernelState, currentState: KernelState
     segDiff = true; return { ...g, revision: revision(monoRev++) };
   });
   const segments = segDiff ? nextSegs : currentState.segments;
-  const [beats, unbeats, sounds, soundClasses] = [harmonizeMap(currentState.beats, replay.beats), harmonizeMap(currentState.unbeats, replay.unbeats), harmonizeMap(currentState.sounds, replay.sounds), harmonizeMap(currentState.soundClasses, replay.soundClasses)];
+  const [beats, unbeats, sounds] = [harmonizeMap(currentState.beats, replay.beats), harmonizeMap(currentState.unbeats, replay.unbeats), harmonizeMap(currentState.sounds, replay.sounds)];
   const [boundaries, spans] = [harmonizeMap(currentState.boundaries, replay.boundaries), harmonizeMap(currentState.spans, replay.spans)];
 
-  const everIds = new Set<string>([...currentState.retiredIds, ...currentState.beats.keys(), ...currentState.unbeats.keys(), ...currentState.sounds.keys(), ...currentState.soundClasses.keys(), ...currentState.boundaries.keys(), ...currentState.segments.map((g) => g.id), ...currentState.spans.keys(), ...seedState.segments.map((g) => g.id), ...currentState.trace.flatMap((t) => t.createdIds)]);
-  const activeNow = new Set<string>([...beats.keys(), ...unbeats.keys(), ...sounds.keys(), ...soundClasses.keys(), ...boundaries.keys(), ...segments.map((g) => g.id), ...spans.keys()]);
   let offersChanged = offers.size !== currentState.offers.size;
   const harmonizedOffers = new Map<OfferId, Offer>();
   for (const [oid, o] of offers) {
@@ -647,16 +863,16 @@ function replayWithRetractions(seedState: KernelState, currentState: KernelState
   }
 
   const dirtyLayers = new Set<LayerName>();
-  if (sounds !== currentState.sounds || soundClasses !== currentState.soundClasses) dirtyLayers.add("sounds");
+  if (sounds !== currentState.sounds) dirtyLayers.add("sounds");
   if (boundaries !== currentState.boundaries || segments !== currentState.segments || spans !== currentState.spans) dirtyLayers.add("segmentation");
   if (beats !== currentState.beats || unbeats !== currentState.unbeats) dirtyLayers.add("pulse");
   if (offersChanged) dirtyLayers.add("offers");
 
   return {
-    ...currentState, beats, unbeats, sounds, soundClasses, boundaries, segments, spans,
+    ...currentState, beats, unbeats, sounds, boundaries, segments, spans,
     offers: offersChanged ? harmonizedOffers : currentState.offers,
     suppressedRejections: currentState.journal.length > 0 ? rejections : currentState.suppressedRejections,
-    journal: [...currentState.journal, appendedEntry], retiredIds: new Set(Array.from(everIds).filter((id) => !activeNow.has(id))),
+    journal: [...currentState.journal, appendedEntry], retiredIds: replay.retiredIds,
     retractedTxIds: nextRetracted, orphanedTxIds: nextOrphaned, undoStack: nextUndoStack, redoStack: nextRedoStack,
     layerRevisions: advanceLayerRevisions(currentState.layerRevisions, dirtyLayers), nextRevision: revision(monoRev),
   };
@@ -678,9 +894,99 @@ export function unretractTransactionInState(seedState: KernelState, currentState
   return replayWithRetractions(seedState, currentState, nextRetracted, nextUndo, currentState.redoStack.filter((id) => id !== targetTxId), { kind: "unretract", targetTxId, ...(viaRedo ? { viaRedo: true } : {}) });
 }
 
+function computeEntityDiffs(before: KernelState, after: KernelState): readonly EntityDiff[] {
+  const diffs: EntityDiff[] = [];
+  for (const id of new Set<BeatId>([...before.beats.keys(), ...after.beats.keys()])) {
+    const [b, a] = [before.beats.get(id) ?? null, after.beats.get(id) ?? null];
+    if (b !== a) diffs.push({ kind: "beat", id, before: b, after: a });
+  }
+  for (const id of new Set<UnbeatId>([...before.unbeats.keys(), ...after.unbeats.keys()])) {
+    const [b, a] = [before.unbeats.get(id) ?? null, after.unbeats.get(id) ?? null];
+    if (b !== a) diffs.push({ kind: "unbeat", id, before: b, after: a });
+  }
+  for (const id of new Set<SoundId>([...before.sounds.keys(), ...after.sounds.keys()])) {
+    const [b, a] = [before.sounds.get(id) ?? null, after.sounds.get(id) ?? null];
+    if (b !== a) diffs.push({ kind: "sound", id, before: b, after: a });
+  }
+  for (const id of new Set<BoundaryId>([...before.boundaries.keys(), ...after.boundaries.keys()])) {
+    const [b, a] = [before.boundaries.get(id) ?? null, after.boundaries.get(id) ?? null];
+    if (b !== a) diffs.push({ kind: "boundary", id, before: b, after: a });
+  }
+  const [bSegs, aSegs] = [new Map(before.segments.map((g) => [g.id, g])), new Map(after.segments.map((g) => [g.id, g]))];
+  for (const id of new Set<SegmentId>([...bSegs.keys(), ...aSegs.keys()])) {
+    const [b, a] = [bSegs.get(id) ?? null, aSegs.get(id) ?? null];
+    if (b !== a) diffs.push({ kind: "segment", id, before: b, after: a });
+  }
+  for (const id of new Set<SpanId>([...before.spans.keys(), ...after.spans.keys()])) {
+    const [b, a] = [before.spans.get(id) ?? null, after.spans.get(id) ?? null];
+    if (b !== a) diffs.push({ kind: "span", id, before: b, after: a });
+  }
+  return diffs;
+}
+
+function computeDiffScope(durationUs: Us, ops: readonly DeltaOp[], diffs: readonly EntityDiff[]): RangeUs {
+  let [lo, hi] = [Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY];
+  const mark = (start: number, end: number): void => {
+    if (start < lo) lo = start;
+    if (end > hi) hi = end;
+  };
+  const includeSegments = ops.some((op) => op.kind === "update_segment" || op.kind === "remove_boundary" || op.kind === "reset_entities");
+  for (const d of diffs) {
+    if (d.kind === "beat" || d.kind === "unbeat" || d.kind === "boundary") {
+      if (d.before !== null) mark(d.before.atUs, d.before.atUs);
+      if (d.after !== null) mark(d.after.atUs, d.after.atUs);
+    } else if (d.kind === "sound" || d.kind === "span" || (d.kind === "segment" && includeSegments)) {
+      if (d.before !== null) mark(d.before.startUs, d.before.endUs);
+      if (d.after !== null) mark(d.after.startUs, d.after.endUs);
+    }
+  }
+  if (!Number.isFinite(lo) || !Number.isFinite(hi)) return rangeUs(0, durationUs);
+  return rangeUs(Math.max(0, lo), Math.min(durationUs, hi));
+}
+
+export function extractRecentEdits(seedState: KernelState, state: KernelState, maxCount?: number): readonly RecentEdit[] {
+  if (maxCount !== undefined && maxCount <= 0) return [];
+  let cur: KernelState = { ...seedState, nextRevision: seedState.nextRevision };
+  const publishedOffers = new Map<OfferId, PublishedOfferRecord>();
+  const edits: RecentEdit[] = [];
+  const entries = state.journal.length > 0 ? state.journal : state.trace.map((tx): JournalEntry => ({ kind: "tx", tx }));
+
+  for (const entry of entries) {
+    if (entry.kind === "publish_offers") {
+      for (const rec of entry.offers) publishedOffers.set(rec.id, rec);
+    } else if (entry.kind === "reject_offers") {
+      const rejectedOffers: Array<{ readonly id: OfferId; readonly scope: OfferScope; readonly delta: StateDelta }> = [];
+      for (const oid of entry.offerIds) {
+        const rec = publishedOffers.get(oid) ?? state.offers.get(oid);
+        if (rec !== undefined) rejectedOffers.push({ id: rec.id, scope: rec.scope, delta: rec.delta });
+      }
+      edits.push({ kind: "reject_offers", offerIds: [...entry.offerIds], rejectedOffers });
+    } else if (entry.kind === "tx") {
+      const tx = entry.tx;
+      if (state.retractedTxIds.has(tx.txId) || state.orphanedTxIds.has(tx.txId)) continue;
+      try {
+        const { state: next } = applyDelta(cur, tx.delta, tx.context, tx.txId);
+        const diffs = computeEntityDiffs(cur, next);
+        const scope = computeDiffScope(cur.audio.durationUs, tx.delta.ops, diffs);
+        if (tx.context.kind === "offer") {
+          const acceptedOfferIds = tx.context.steps?.map((s) => s.offerId) ?? [tx.context.offerId];
+          edits.push({ kind: "accept_offers", txId: tx.txId, acceptedOfferIds, scope, diffs });
+        } else {
+          edits.push({ kind: "user_tx", txId: tx.txId, label: tx.label, scope, diffs });
+        }
+        cur = { ...next, trace: [...cur.trace, tx] };
+      } catch {
+        // Skip orphaned/unreplayable tx
+      }
+    }
+  }
+
+  return maxCount !== undefined && edits.length > maxCount ? edits.slice(edits.length - maxCount) : edits;
+}
+
 export function applyJournalEntry(seedState: KernelState, state: KernelState, entry: JournalEntry): KernelState {
-  if (entry.kind === "publish_offers") return applyPublishOffersRecords(state, entry.offers).state;
-  if (entry.kind === "reject_offer") return applyRejectOfferInState(state, entry.offerId);
+  if (entry.kind === "publish_offers") return applyPublishOffersRecords(state, entry.offers, entry.proposals).state;
+  if (entry.kind === "reject_offers") return applyRejectOffersInState(state, entry.offerIds);
   if (entry.kind === "retract") return retractTransactionInState(seedState, state, entry.targetTxId, entry.viaUndo === true ? { viaUndo: true } : undefined);
   if (entry.kind === "unretract") return unretractTransactionInState(seedState, state, entry.targetTxId, entry.viaRedo === true ? { viaRedo: true } : undefined);
   const tx = entry.tx;

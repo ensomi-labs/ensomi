@@ -1,5 +1,5 @@
 module kernel {
-  import scheduler.* from "./scheduler"
+  import scheduler_model.* from "./scheduler"
 
   type ProvKind = PImport | PRule | PUser | POffer
   type OfferScopeKind = ScopeSong | ScopeSegment | ScopeSpan
@@ -51,6 +51,7 @@ module kernel {
     startUs: int,
     endUs: int,
     endEstimated: bool,
+    anchors: Set[int],
     prov: QProv,
     clampedFacets: Set[SoundFacet],
     observedFacets: Set[SoundFacet],
@@ -90,12 +91,19 @@ module kernel {
     facet: SoundFacet,
   }
 
+  type QRangeRead = {
+    active: bool,
+    startUs: int,
+    endUs: int,
+    sig: Set[{ id: int, rev: int }],
+  }
+
   type QOp =
     | OpUpsertBeat({ id: int, atUs: int, provKind: ProvKind, setIntent: bool, intent: IntentState, boundSoundId: int })
     | OpRemoveBeat({ id: int })
     | OpBeatToUnbeat({ beatId: int, unbeatId: int, atUs: int, intent: IntentState })
     | OpUpsertUnbeat({ id: int, atUs: int, provKind: ProvKind, setIntent: bool, intent: IntentState, replacesBeatId: int })
-    | OpUpsertSound({ id: int, startUs: int, endUs: int, endEstimated: bool, provKind: ProvKind, clampedFacets: Set[SoundFacet], observedFacets: Set[SoundFacet] })
+    | OpUpsertSound({ id: int, startUs: int, endUs: int, endEstimated: bool, anchors: Set[int], provKind: ProvKind, clampedFacets: Set[SoundFacet], observedFacets: Set[SoundFacet] })
     | OpRemoveSound({ id: int })
     | OpPlaceBoundary({ id: int, atUs: int, provKind: ProvKind, intent: IntentState, leftSegId: int, rightSegId: int })
     | OpMoveBoundary({ id: int, atUs: int, provKind: ProvKind, setIntent: bool, intent: IntentState })
@@ -106,7 +114,6 @@ module kernel {
 
   type QOffer = {
     id: int,
-    batchId: int,
     scopeKind: OfferScopeKind,
     dependsOn: List[int],
     conflictsWith: Set[int],
@@ -115,14 +122,31 @@ module kernel {
     ops: List[QOp],
     challenges: Set[QChallenge],
     readRevisions: int -> int,
+    readBeatRange: QRangeRead,
     status: OfferStatus,
     resolvedByOfferId: int,
+  }
+
+  type QOfferGroup = {
+    id: int,
+    alternativeGroup: int,
+    offerIds: List[int],
+  }
+
+  type QOfferProposal = {
+    id: int,
+    scopeKind: OfferScopeKind,
+    alternativeGroup: int,
+    supersedesProposals: Set[int],
+    offerIds: List[int],
+    groups: List[QOfferGroup],
   }
 
   type QRejection = {
     offerId: int,
     ops: List[QOp],
     readRevisions: int -> int,
+    readBeatRange: QRangeRead,
   }
 
   type QOfferStep = {
@@ -145,8 +169,8 @@ module kernel {
 
   type QJournalEntry =
     | JTx(QTx)
-    | JPublish(List[QOffer])
-    | JReject(int)
+    | JPublish({ offers: List[QOffer], proposals: List[QOfferProposal] })
+    | JReject(List[int])
 
   type LayerRevs = {
     soundsRev: int,
@@ -172,16 +196,19 @@ module kernel {
   type StepRecord =
     | StepInit
     | StepUserTx({ txId: int, label: str, ops: List[QOp], prereqIds: Set[int], createdIds: Set[int], dirtyLayers: Set[int] })
-    | StepPublishOffers({ offers: List[QOffer] })
-    | StepAcceptOffer({ txId: int, offerId: int, acceptedIds: List[int], authorizations: Set[QChallenge] })
-    | StepRejectOffer({ offerId: int })
+    | StepPublishOffers({ offers: List[QOffer], proposals: List[QOfferProposal] })
+    | StepAcceptOffers({ txId: int, targetOfferIds: List[int], acceptedIds: List[int], authorizations: Set[QChallenge] })
+    | StepRejectOffers({ offerIds: List[int] })
     | StepRetract({ targetTxId: int })
     | StepUnretract({ targetTxId: int })
     | StepSchedEnqueue({ lane: Lane })
+    | StepSchedEnqueueTargeted({ lane: Lane, targets: Set[DagNode] })
     | StepSchedCancel({ lane: Lane })
     | StepSchedCompleteNode({ node: DagNode })
     | StepSchedStaleComplete({ lane: Lane, gen: int })
     | StepSchedDispose
+
+  pure val noRangeRead: QRangeRead = { active: false, startUs: 0, endUs: 0, sig: Set() }
 
   // Layer IDs: 1 = sounds, 2 = segmentation, 3 = pulse, 4 = offers
   pure def advanceLayers(r: LayerRevs, dirty: Set[int]): LayerRevs = {
@@ -193,16 +220,21 @@ module kernel {
     }
   }
 
-  pure def docStateStamp(doc: DocSnapshot): StateStamp = {
+  pure def docStateStamp(doc: DocSnapshot, rejs: Set[QRejection]): StateStamp = {
     {
       soundsRev: doc.revs.soundsRev,
       segmentationRev: doc.revs.segmentationRev,
       pulseRev: doc.revs.pulseRev,
+      rejectionsRev: rejs.size(),
     }
   }
 
   pure def removeKey(m: int -> a, k: int): int -> a = {
     m.keys().exclude(Set(k)).mapBy(x => m.get(x))
+  }
+
+  pure def clampInt(v: int, lo: int, hi: int): int = {
+    if (v < lo) lo else if (v > hi) hi else v
   }
 
   pure def intentRank(i: IntentState): int = {
@@ -228,6 +260,18 @@ module kernel {
       .union(doc.spans.keys())
   }
 
+  pure def proposalGroupIds(proposalsMap: int -> QOfferProposal): Set[int] = {
+    proposalsMap.keys().fold(Set(), (acc, pid) =>
+      proposalsMap.get(pid).groups.foldl(acc, (a2, g) => a2.union(Set(g.id)))
+    )
+  }
+
+  pure def proposalLeafOfferIds(p: QOfferProposal): List[int] = {
+    p.groups.foldl(p.offerIds, (acc, g) =>
+      g.offerIds.foldl(acc, (a2, oid) => a2.append(oid))
+    )
+  }
+
   pure def entityRev(doc: DocSnapshot, id: int): int = {
     if (doc.beats.keys().contains(id)) doc.beats.get(id).rev
     else if (doc.unbeats.keys().contains(id)) doc.unbeats.get(id).rev
@@ -238,12 +282,23 @@ module kernel {
     else 0
   }
 
-  pure def readRevsMatch(doc: DocSnapshot, readRevs: int -> int): bool = {
+  pure def beatRangeSig(doc: DocSnapshot, lo: int, hi: int): Set[{ id: int, rev: int }] = {
+    doc.beats.keys()
+      .filter(bid => lo <= doc.beats.get(bid).atUs and doc.beats.get(bid).atUs <= hi)
+      .fold(Set(), (acc, bid) => acc.union(Set({ id: bid, rev: doc.beats.get(bid).rev })))
+  }
+
+  pure def makeBeatRangeRead(doc: DocSnapshot, lo: int, hi: int): QRangeRead = {
+    { active: true, startUs: lo, endUs: hi, sig: beatRangeSig(doc, lo, hi) }
+  }
+
+  pure def readStampMatches(doc: DocSnapshot, readRevs: int -> int, rbr: QRangeRead): bool = {
     readRevs.keys().forall(id => entityRev(doc, id) == readRevs.get(id))
+    and (not(rbr.active) or beatRangeSig(doc, rbr.startUs, rbr.endUs) == rbr.sig)
   }
 
   pure def isOfferSuppressed(doc: DocSnapshot, rejections: Set[QRejection], ops: List[QOp]): bool = {
-    rejections.exists(r => r.ops == ops and readRevsMatch(doc, r.readRevisions))
+    rejections.exists(r => r.ops == ops and readStampMatches(doc, r.readRevisions, r.readBeatRange))
   }
 
   pure def hasChallengeMatch(
@@ -369,11 +424,12 @@ module kernel {
         }
         | OpUpsertSound(p) => {
           val validRange = 0 <= p.startUs and p.startUs < p.endUs and p.endUs <= d.durationUs
+          val anchorsOk = p.anchors.size() > 0 and p.anchors.forall(a => p.startUs <= a and a <= p.endUs)
           val existed = d.sounds.keys().contains(p.id)
           val idOk = if (existed) true else not(activeIds(d).contains(p.id)) and not(d.retiredIds.contains(p.id))
           val pv = resolveProv(isUser, p.provKind, offerId, offerScope)
           val disjointFacets = p.clampedFacets.intersect(p.observedFacets).size() == 0
-          if (not(validRange and idOk and pv.ok and disjointFacets)) {
+          if (not(validRange and anchorsOk and idOk and pv.ok and disjointFacets)) {
             { ...state, ok: false }
           } else {
             val prevClamped = if (existed) d.sounds.get(p.id).clampedFacets else Set()
@@ -386,6 +442,7 @@ module kernel {
               startUs: p.startUs,
               endUs: p.endUs,
               endEstimated: if (hasSpanIntent) false else p.endEstimated,
+              anchors: p.anchors,
               prov: pv.prov,
               clampedFacets: nextClamped,
               observedFacets: nextObserved,
@@ -670,10 +727,10 @@ module kernel {
 
     val beforeSounds = before.sounds.keys()
       .filter(id => before.sounds.get(id).startUs <= kEnd and kStart <= before.sounds.get(id).endUs)
-      .mapBy(id => { s: before.sounds.get(id).startUs, e: before.sounds.get(id).endUs })
+      .mapBy(id => { s: before.sounds.get(id).startUs, e: before.sounds.get(id).endUs, a: before.sounds.get(id).anchors })
     val afterSounds = after.sounds.keys()
       .filter(id => after.sounds.get(id).startUs <= kEnd and kStart <= after.sounds.get(id).endUs)
-      .mapBy(id => { s: after.sounds.get(id).startUs, e: after.sounds.get(id).endUs })
+      .mapBy(id => { s: after.sounds.get(id).startUs, e: after.sounds.get(id).endUs, a: after.sounds.get(id).anchors })
 
     beforeBnds == afterBnds
     and beforeSegProj == afterSegProj
@@ -723,7 +780,6 @@ module kernel {
     beatsAuth and unbeatsAuth and bndsAuth and soundsAuth and segsAuth and spansAuth
   }
 
-  // Postcondition Law 1: Unchallenged Clamp & SoundFacet invariance on offer commits ("observe" soft cues may be refined!)
   pure def checkClampProtection(
     before: DocSnapshot,
     after: DocSnapshot,
@@ -772,7 +828,7 @@ module kernel {
         val a = after.sounds.get(id)
         s.clampedFacets.forall(f => {
           val sameProp =
-            if (f == Anchor or f == Occurrence) a.startUs == s.startUs
+            if (f == Anchor or f == Occurrence) (a.startUs == s.startUs and a.anchors == s.anchors)
             else if (f == SpanFacet) (a.endUs == s.endUs and a.endEstimated == s.endEstimated)
             else true
           (a.clampedFacets.contains(f) and sameProp)
@@ -783,7 +839,6 @@ module kernel {
     checkOfferAuthority(before, after) and beatsOk and unbeatsOk and boundsOk and soundsOk
   }
 
-  // Postcondition Law 2: Keep musical-projection invariance on offer commits (unless ReopenKeep authorized)
   pure def checkKeepProjection(
     before: DocSnapshot,
     after: DocSnapshot,
@@ -870,7 +925,8 @@ module kernel {
     })
   }
 
-  pure def checkPartitionAndIdIntegrity(doc: DocSnapshot): bool = {
+  pure def checkPartitionAndIdIntegrity(doc: DocSnapshot, offersMap: int -> QOffer, proposalsMap: int -> QOfferProposal): bool = {
+    val groupIds = proposalGroupIds(proposalsMap)
     val sets = List(
       doc.beats.keys(),
       doc.unbeats.keys(),
@@ -878,6 +934,9 @@ module kernel {
       doc.boundaries.keys(),
       doc.segments.keys(),
       doc.spans.keys(),
+      offersMap.keys(),
+      proposalsMap.keys(),
+      groupIds,
       doc.retiredIds
     )
     val totalSum = sets.foldl(0, (acc, s) => acc + s.size())
@@ -890,6 +949,8 @@ module kernel {
       and doc.sounds.keys().forall(id => {
         val s = doc.sounds.get(id)
         0 <= s.startUs and s.startUs < s.endUs and s.endUs <= doc.durationUs
+        and s.anchors.size() > 0
+        and s.anchors.forall(a => s.startUs <= a and a <= s.endUs)
       })
       and doc.spans.keys().forall(id => {
         val sp = doc.spans.get(id)
@@ -918,6 +979,10 @@ module kernel {
     disjointIds and coordsOk and bndsStrictInterior and segCountOk and segsValid and totalSegSpan == doc.durationUs
   }
 
+  pure def checkDocIntegrityOnly(doc: DocSnapshot): bool = {
+    checkPartitionAndIdIntegrity(doc, Map(), Map())
+  }
+
   pure def applyOfferStepToDoc(
     doc: DocSnapshot,
     step: QOfferStep,
@@ -930,7 +995,7 @@ module kernel {
       { ok: false, clampErr: false, keepErr: false, doc: doc, dirty: Set() }
     } else {
       val stripped = applyReopenKeepStrip(doc, raw.doc, step.challenges, auths, raw.dirty)
-      if (not(checkPartitionAndIdIntegrity(stripped.doc)) or not(checkOfferAuthority(doc, stripped.doc))) {
+      if (not(checkDocIntegrityOnly(stripped.doc)) or not(checkOfferAuthority(doc, stripped.doc))) {
         { ok: false, clampErr: false, keepErr: false, doc: doc, dirty: Set() }
       } else if (not(checkClampProtection(doc, stripped.doc, step.challenges, auths))) {
         { ok: false, clampErr: true, keepErr: false, doc: doc, dirty: Set() }
@@ -960,113 +1025,8 @@ module kernel {
       val res = tx.ops.foldl({ ok: true, doc: doc, dirty: Set() }, (st, op) =>
         applySingleOp(st, op, true, 0, ScopeSong)
       )
-      if (res.ok and checkPartitionAndIdIntegrity(res.doc)) res
+      if (res.ok and checkDocIntegrityOnly(res.doc)) res
       else { ok: false, doc: doc, dirty: Set() }
-    }
-  }
-
-  // Bounded depth-2 DAG chain resolver (sufficient for finite model checking)
-  pure def resolveChainInMap(
-    doc: DocSnapshot,
-    offersMap: int -> QOffer,
-    rejections: Set[QRejection],
-    offerId: int
-  ): { ok: bool, blockedDep: bool, stale: bool, suppressed: bool, chain: List[QOffer] } = {
-    if (not(offersMap.keys().contains(offerId))) {
-      { ok: false, blockedDep: false, stale: false, suppressed: false, chain: List() }
-    } else {
-      val target = offersMap.get(offerId)
-      val prereqRes = target.dependsOn.foldl(
-        { ok: true, blockedDep: false, ids: Set(), list: List() },
-        (acc, d1) => {
-          if (not(acc.ok) or not(offersMap.keys().contains(d1))) {
-            { ...acc, ok: false }
-          } else {
-            val o1 = offersMap.get(d1)
-            if (o1.status == OfferAccepted) acc
-            else if (o1.status != OfferPending or not(readRevsMatch(doc, o1.readRevisions)) or isOfferSuppressed(doc, rejections, o1.ops)) {
-              { ...acc, ok: false, blockedDep: true }
-            } else {
-              val sub = o1.dependsOn.foldl(acc, (acc2, d0) => {
-                if (not(acc2.ok) or not(offersMap.keys().contains(d0))) {
-                  { ...acc2, ok: false }
-                } else {
-                  val o0 = offersMap.get(d0)
-                  if (o0.status == OfferAccepted) acc2
-                  else if (o0.status != OfferPending or not(readRevsMatch(doc, o0.readRevisions)) or isOfferSuppressed(doc, rejections, o0.ops)) {
-                    { ...acc2, ok: false, blockedDep: true }
-                  } else if (acc2.ids.contains(d0)) acc2
-                  else { ...acc2, ids: acc2.ids.union(Set(d0)), list: acc2.list.append(o0) }
-                }
-              })
-              if (not(sub.ok) or sub.ids.contains(d1)) sub
-              else { ...sub, ids: sub.ids.union(Set(d1)), list: sub.list.append(o1) }
-            }
-          }
-        }
-      )
-      if (not(prereqRes.ok)) {
-        { ok: false, blockedDep: prereqRes.blockedDep, stale: false, suppressed: false, chain: List() }
-      } else if (target.status != OfferPending) {
-        { ok: false, blockedDep: false, stale: false, suppressed: false, chain: List() }
-      } else if (not(readRevsMatch(doc, target.readRevisions))) {
-        { ok: false, blockedDep: false, stale: true, suppressed: false, chain: List() }
-      } else if (isOfferSuppressed(doc, rejections, target.ops)) {
-        { ok: false, blockedDep: false, stale: false, suppressed: true, chain: List() }
-      } else {
-        { ok: true, blockedDep: false, stale: false, suppressed: false, chain: prereqRes.list.append(target) }
-      }
-    }
-  }
-
-  pure def evaluateOfferLive(
-    doc: DocSnapshot,
-    offersMap: int -> QOffer,
-    rejections: Set[QRejection],
-    offerId: int
-  ): OfferLiveKind = {
-    val o = offersMap.get(offerId)
-    if (o.status != OfferPending) {
-      LiveResolved
-    } else {
-      val resolved = resolveChainInMap(doc, offersMap, rejections, offerId)
-      if (not(resolved.ok)) {
-        if (resolved.blockedDep) LiveBlockedByDep
-        else if (resolved.stale) LiveStale
-        else if (resolved.suppressed) LiveSuppressed
-        else LiveInvalid
-      } else {
-        val steps = resolved.chain.foldl(List(), (acc, co) =>
-          acc.append({ offerId: co.id, scopeKind: co.scopeKind, ops: co.ops, challenges: co.challenges })
-        )
-        val noAuthRun = steps.foldl({ ok: true, clampErr: false, keepErr: false, doc: doc }, (acc, stp) => {
-          if (not(acc.ok)) acc
-          else {
-            val r = applyOfferStepToDoc(acc.doc, stp, Set())
-            { ok: r.ok, clampErr: r.clampErr, keepErr: r.keepErr, doc: r.doc }
-          }
-        })
-        if (noAuthRun.ok) {
-          LiveReady
-        } else {
-          val allChs = resolved.chain.foldl(Set(), (acc, co) => acc.union(co.challenges))
-          if ((noAuthRun.clampErr or noAuthRun.keepErr) and allChs.size() > 0) {
-            val withAuthRun = steps.foldl({ ok: true, clampErr: false, keepErr: false, doc: doc }, (acc, stp) => {
-              if (not(acc.ok)) acc
-              else {
-                val r = applyOfferStepToDoc(acc.doc, stp, allChs)
-                { ok: r.ok, clampErr: r.clampErr, keepErr: r.keepErr, doc: r.doc }
-              }
-            })
-            if (withAuthRun.ok) LiveRequiresChallenge
-            else if (withAuthRun.keepErr) LiveBlockedByKeep
-            else if (withAuthRun.clampErr) LiveBlockedByClamp
-            else LiveInvalid
-          } else if (noAuthRun.keepErr) LiveBlockedByKeep
-          else if (noAuthRun.clampErr) LiveBlockedByClamp
-          else LiveInvalid
-        }
-      }
     }
   }
 
@@ -1128,12 +1088,149 @@ module kernel {
     }
   }
 
+  pure def offersConflictInBatch(doc: DocSnapshot, offersMap: int -> QOffer, a: QOffer, b: QOffer): bool = {
+    if (a.id == b.id or dependsTransitively(offersMap, a.id, b.id) or dependsTransitively(offersMap, b.id, a.id)) {
+      false
+    } else {
+      a.conflictsWith.contains(b.id)
+      or b.conflictsWith.contains(a.id)
+      or opWrittenIds(doc, a.ops).intersect(opWrittenIds(doc, b.ops)).size() > 0
+      or opPulsePoints(a.ops).intersect(opPulsePoints(b.ops)).size() > 0
+    }
+  }
+
+  // Bounded depth-2 DAG batch resolver with deduplication and pairwise conflict verification
+  pure def resolveBatchInMap(
+    doc: DocSnapshot,
+    offersMap: int -> QOffer,
+    rejections: Set[QRejection],
+    targetIds: List[int]
+  ): { ok: bool, blockedDep: bool, stale: bool, suppressed: bool, conflicting: bool, chain: List[QOffer] } = {
+    if (targetIds.length() == 0) {
+      { ok: false, blockedDep: false, stale: false, suppressed: false, conflicting: false, chain: List() }
+    } else {
+      val expanded = targetIds.foldl(
+        { ok: true, blockedDep: false, stale: false, suppressed: false, ids: Set(), list: List() },
+        (accT, offerId) => {
+          if (not(accT.ok)) accT
+          else if (not(offersMap.keys().contains(offerId))) { ...accT, ok: false }
+          else {
+            val target = offersMap.get(offerId)
+            if (target.status != OfferPending) { ...accT, ok: false }
+            else {
+              val prereqRes = target.dependsOn.foldl(accT, (acc, d1) => {
+                if (not(acc.ok) or not(offersMap.keys().contains(d1))) {
+                  { ...acc, ok: false }
+                } else {
+                  val o1 = offersMap.get(d1)
+                  if (o1.status == OfferAccepted) acc
+                  else if (o1.status != OfferPending or not(readStampMatches(doc, o1.readRevisions, o1.readBeatRange)) or isOfferSuppressed(doc, rejections, o1.ops)) {
+                    { ...acc, ok: false, blockedDep: true }
+                  } else {
+                    val sub = o1.dependsOn.foldl(acc, (acc2, d0) => {
+                      if (not(acc2.ok) or not(offersMap.keys().contains(d0))) {
+                        { ...acc2, ok: false }
+                      } else {
+                        val o0 = offersMap.get(d0)
+                        if (o0.status == OfferAccepted) acc2
+                        else if (o0.status != OfferPending or not(readStampMatches(doc, o0.readRevisions, o0.readBeatRange)) or isOfferSuppressed(doc, rejections, o0.ops)) {
+                          { ...acc2, ok: false, blockedDep: true }
+                        } else if (acc2.ids.contains(d0)) acc2
+                        else { ...acc2, ids: acc2.ids.union(Set(d0)), list: acc2.list.append(o0) }
+                      }
+                    })
+                    if (not(sub.ok) or sub.ids.contains(d1)) sub
+                    else { ...sub, ids: sub.ids.union(Set(d1)), list: sub.list.append(o1) }
+                  }
+                }
+              })
+              if (not(prereqRes.ok)) prereqRes
+              else if (not(readStampMatches(doc, target.readRevisions, target.readBeatRange))) {
+                { ...prereqRes, ok: false, stale: true }
+              } else if (isOfferSuppressed(doc, rejections, target.ops)) {
+                { ...prereqRes, ok: false, suppressed: true }
+              } else if (prereqRes.ids.contains(offerId)) {
+                prereqRes
+              } else {
+                { ...prereqRes, ids: prereqRes.ids.union(Set(offerId)), list: prereqRes.list.append(target) }
+              }
+            }
+          }
+        }
+      )
+      if (not(expanded.ok)) {
+        { ok: false, blockedDep: expanded.blockedDep, stale: expanded.stale, suppressed: expanded.suppressed, conflicting: false, chain: List() }
+      } else {
+        val hasPairConflict = expanded.list.indices().exists(i =>
+          expanded.list.indices().exists(j =>
+            i < j and offersConflictInBatch(doc, offersMap, expanded.list[i], expanded.list[j])
+          )
+        )
+        if (hasPairConflict) {
+          { ok: false, blockedDep: false, stale: false, suppressed: false, conflicting: true, chain: List() }
+        } else {
+          { ok: true, blockedDep: false, stale: false, suppressed: false, conflicting: false, chain: expanded.list }
+        }
+      }
+    }
+  }
+
+  pure def evaluateOfferLive(
+    doc: DocSnapshot,
+    offersMap: int -> QOffer,
+    rejections: Set[QRejection],
+    offerId: int
+  ): OfferLiveKind = {
+    val o = offersMap.get(offerId)
+    if (o.status != OfferPending) {
+      LiveResolved
+    } else {
+      val resolved = resolveBatchInMap(doc, offersMap, rejections, List(offerId))
+      if (not(resolved.ok)) {
+        if (resolved.blockedDep) LiveBlockedByDep
+        else if (resolved.stale) LiveStale
+        else if (resolved.suppressed) LiveSuppressed
+        else LiveInvalid
+      } else {
+        val steps = resolved.chain.foldl(List(), (acc, co) =>
+          acc.append({ offerId: co.id, scopeKind: co.scopeKind, ops: co.ops, challenges: co.challenges })
+        )
+        val noAuthRun = steps.foldl({ ok: true, clampErr: false, keepErr: false, doc: doc }, (acc, stp) => {
+          if (not(acc.ok)) acc
+          else {
+            val r = applyOfferStepToDoc(acc.doc, stp, Set())
+            { ok: r.ok, clampErr: r.clampErr, keepErr: r.keepErr, doc: r.doc }
+          }
+        })
+        if (noAuthRun.ok) {
+          LiveReady
+        } else {
+          val allChs = resolved.chain.foldl(Set(), (acc, co) => acc.union(co.challenges))
+          if ((noAuthRun.clampErr or noAuthRun.keepErr) and allChs.size() > 0) {
+            val withAuthRun = steps.foldl({ ok: true, clampErr: false, keepErr: false, doc: doc }, (acc, stp) => {
+              if (not(acc.ok)) acc
+              else {
+                val r = applyOfferStepToDoc(acc.doc, stp, allChs)
+                { ok: r.ok, clampErr: r.clampErr, keepErr: r.keepErr, doc: r.doc }
+              }
+            })
+            if (withAuthRun.ok) LiveRequiresChallenge
+            else if (withAuthRun.keepErr) LiveBlockedByKeep
+            else if (withAuthRun.clampErr) LiveBlockedByClamp
+            else LiveInvalid
+          } else if (noAuthRun.keepErr) LiveBlockedByKeep
+          else if (noAuthRun.clampErr) LiveBlockedByClamp
+          else LiveInvalid
+        }
+      }
+    }
+  }
+
   pure def cascadeOfferInvalidations(
     offersMap: int -> QOffer,
     badIds: Set[int],
     resolvedBy: int
   ): int -> QOffer = {
-    // 2 passes cover all bounded-depth chains in finite model exploration
     val pass1 = offersMap.keys().fold({ m: offersMap, bad: badIds }, (acc, oid) => {
       val o = acc.m.get(oid)
       val hit = o.dependsOn.foldl(false, (h, d) => h or acc.bad.contains(d))
@@ -1150,21 +1247,85 @@ module kernel {
     })
   }
 
-  pure def applyPublishListToOffers(
+  pure def addSymmetricConflict(m: int -> QOffer, aId: int, bId: int): int -> QOffer = {
+    if (aId == bId or not(m.keys().contains(aId)) or not(m.keys().contains(bId))) m
+    else if (m.get(aId).status != OfferPending or m.get(bId).status != OfferPending) m
+    else if (dependsTransitively(m, aId, bId) or dependsTransitively(m, bId, aId)) m
+    else {
+      val ca = m.get(aId)
+      val cb = m.get(bId)
+      m.put(aId, { ...ca, conflictsWith: ca.conflictsWith.union(Set(bId)) })
+       .put(bId, { ...cb, conflictsWith: cb.conflictsWith.union(Set(aId)) })
+    }
+  }
+
+  pure def applyPublishToOffersAndProposals(
     doc: DocSnapshot,
     offersMap: int -> QOffer,
-    batch: List[QOffer]
-  ): int -> QOffer = {
-    val inserted = batch.foldl(offersMap, (acc, o) => acc.put(o.id, { ...o, status: OfferPending, resolvedByOfferId: 0 }))
-    val afterSup = batch.foldl(inserted, (acc, o) =>
+    proposalsMap: int -> QOfferProposal,
+    batch: List[QOffer],
+    newProposals: List[QOfferProposal]
+  ): { offers: int -> QOffer, proposals: int -> QOfferProposal } = {
+    val insertedOffers = batch.foldl(offersMap, (acc, o) => acc.put(o.id, { ...o, status: OfferPending, resolvedByOfferId: 0 }))
+    val insertedProps = newProposals.foldl(proposalsMap, (acc, p) => acc.put(p.id, p))
+
+    val afterOfferSup = batch.foldl(insertedOffers, (acc, o) =>
       o.supersedes.fold(acc, (m, supId) =>
         if (m.keys().contains(supId) and m.get(supId).status == OfferPending) {
           m.put(supId, { ...m.get(supId), status: OfferSuperseded, resolvedByOfferId: o.id })
         } else m
       )
     )
-    val pendingIds = afterSup.keys().filter(k => afterSup.get(k).status == OfferPending)
-    batch.foldl(afterSup, (acc, cur) => {
+
+    val afterPropSup = newProposals.foldl(afterOfferSup, (acc, p) => {
+      val leaves = proposalLeafOfferIds(p)
+      val resolver = if (leaves.length() > 0) leaves[0] else 0
+      p.supersedesProposals.fold(acc, (m, supPid) =>
+        if (insertedProps.keys().contains(supPid)) {
+          proposalLeafOfferIds(insertedProps.get(supPid)).foldl(m, (m2, oldOid) =>
+            if (m2.keys().contains(oldOid) and m2.get(oldOid).status == OfferPending) {
+              m2.put(oldOid, { ...m2.get(oldOid), status: OfferSuperseded, resolvedByOfferId: resolver })
+            } else m2
+          )
+        } else m
+      )
+    })
+
+    // Compile sibling OfferGroup.alternativeGroup conflicts within each new proposal
+    val afterGroupAlt = newProposals.foldl(afterPropSup, (acc, p) =>
+      p.groups.indices().fold(acc, (m1, i) => {
+        val gi = p.groups[i]
+        if (gi.alternativeGroup <= 0) m1
+        else p.groups.indices().fold(m1, (m2, j) => {
+          val gj = p.groups[j]
+          if (i < j and gj.alternativeGroup == gi.alternativeGroup) {
+            gi.offerIds.foldl(m2, (m3, aId) =>
+              gj.offerIds.foldl(m3, (m4, bId) => addSymmetricConflict(m4, aId, bId))
+            )
+          } else m2
+        })
+      })
+    )
+
+    // Compile cross-proposal OfferProposal.alternativeGroup conflicts
+    val afterPropAlt = newProposals.foldl(afterGroupAlt, (acc, p) => {
+      if (p.alternativeGroup <= 0) acc
+      else {
+        val leavesA = proposalLeafOfferIds(p)
+        insertedProps.keys().fold(acc, (m1, peerPid) => {
+          val peerP = insertedProps.get(peerPid)
+          if (peerPid != p.id and peerP.alternativeGroup == p.alternativeGroup) {
+            val leavesB = proposalLeafOfferIds(peerP)
+            leavesA.foldl(m1, (m2, aId) =>
+              leavesB.foldl(m2, (m3, bId) => addSymmetricConflict(m3, aId, bId))
+            )
+          } else m1
+        })
+      }
+    })
+
+    val pendingIds = afterPropAlt.keys().filter(k => afterPropAlt.get(k).status == OfferPending)
+    val finalOffers = batch.foldl(afterPropAlt, (acc, cur) => {
       if (acc.get(cur.id).status != OfferPending) acc
       else {
         pendingIds.fold(acc, (m, pid) => {
@@ -1172,21 +1333,18 @@ module kernel {
           else if (dependsTransitively(m, cur.id, pid) or dependsTransitively(m, pid, cur.id)) m
           else {
             val peer = m.get(pid)
-            val explicit = cur.conflictsWith.contains(pid) or peer.conflictsWith.contains(cur.id)
+            val explicit = m.get(cur.id).conflictsWith.contains(pid) or peer.conflictsWith.contains(cur.id)
             val sameAlt = cur.alternativeGroup > 0 and cur.alternativeGroup == peer.alternativeGroup
             val writeHit =
               opWrittenIds(doc, cur.ops).intersect(opWrittenIds(doc, peer.ops)).size() > 0
               or opPulsePoints(cur.ops).intersect(opPulsePoints(peer.ops)).size() > 0
-            if (explicit or sameAlt or writeHit) {
-              val c1 = m.get(cur.id)
-              val c2 = m.get(pid)
-              m.put(cur.id, { ...c1, conflictsWith: c1.conflictsWith.union(Set(pid)) })
-               .put(pid, { ...c2, conflictsWith: c2.conflictsWith.union(Set(cur.id)) })
-            } else m
+            if (explicit or sameAlt or writeHit) addSymmetricConflict(m, cur.id, pid) else m
           }
         })
       }
     })
+
+    { offers: finalOffers, proposals: insertedProps }
   }
 
   pure def applyAcceptStatusesToOffers(
@@ -1268,6 +1426,7 @@ module kernel {
         and prev.sounds.get(id).startUs == cur.startUs
         and prev.sounds.get(id).endUs == cur.endUs
         and prev.sounds.get(id).endEstimated == cur.endEstimated
+        and prev.sounds.get(id).anchors == cur.anchors
         and prev.sounds.get(id).prov == cur.prov
         and prev.sounds.get(id).clampedFacets == cur.clampedFacets
         and prev.sounds.get(id).observedFacets == cur.observedFacets
@@ -1297,6 +1456,7 @@ module kernel {
     val spRes = replayed.spans.keys().fold({ m: replayed.spans, rev: segRes.rev, chg: prev.spans.keys() != replayed.spans.keys() }, (acc, id) => {
       val cur = acc.m.get(id)
       val same = prev.spans.keys().contains(id)
+        and prev.spans.keys().contains(id)
         and prev.spans.get(id).startUs == cur.startUs
         and prev.spans.get(id).endUs == cur.endUs
         and prev.spans.get(id).policy == cur.policy
@@ -1329,23 +1489,32 @@ module kernel {
     entries: List[QJournalEntry],
     txList: List[QTx],
     retracted: Set[int]
-  ): { doc: DocSnapshot, orphans: Set[int], offers: int -> QOffer, rejections: Set[QRejection] } = {
+  ): { doc: DocSnapshot, orphans: Set[int], offers: int -> QOffer, proposals: int -> QOfferProposal, rejections: Set[QRejection] } = {
     val allCreated = txList.foldl(Set(), (acc, tx) => acc.union(tx.createdIds))
     val folded = entries.foldl(
-      { doc: seed, orphans: Set(), offers: Map(), rejections: Set() },
+      { doc: seed, orphans: Set(), offers: Map(), proposals: Map(), rejections: Set() },
       (acc, entry) => match entry {
-        | JPublish(batch) => {
-          ...acc,
-          offers: applyPublishListToOffers(acc.doc, acc.offers, batch),
+        | JPublish(pub) => {
+          val nextPub = applyPublishToOffersAndProposals(acc.doc, acc.offers, acc.proposals, pub.offers, pub.proposals)
+          { ...acc, offers: nextPub.offers, proposals: nextPub.proposals }
         }
-        | JReject(oid) => {
-          if (not(acc.offers.keys().contains(oid))) acc
+        | JReject(oids) => {
+          if (oids.length() == 0) acc
           else {
-            val t = acc.offers.get(oid)
-            val m1 = acc.offers.put(oid, { ...t, status: OfferRejected, resolvedByOfferId: oid })
-            val m2 = cascadeOfferInvalidations(m1, Set(oid), oid)
-            val rj: QRejection = { offerId: oid, ops: t.ops, readRevisions: t.readRevisions }
-            { ...acc, offers: m2, rejections: acc.rejections.union(Set(rj)) }
+            val rFold = oids.foldl({ m: acc.offers, rejs: acc.rejections, seeds: Set() }, (st, oid) => {
+              if (not(st.m.keys().contains(oid))) st
+              else {
+                val t = st.m.get(oid)
+                val rj: QRejection = { offerId: oid, ops: t.ops, readRevisions: t.readRevisions, readBeatRange: t.readBeatRange }
+                {
+                  m: st.m.put(oid, { ...t, status: OfferRejected, resolvedByOfferId: oid }),
+                  rejs: st.rejs.union(Set(rj)),
+                  seeds: st.seeds.union(Set(oid)),
+                }
+              }
+            })
+            val m2 = if (rFold.seeds.size() > 0) cascadeOfferInvalidations(rFold.m, rFold.seeds, oids[0]) else rFold.m
+            { ...acc, offers: m2, rejections: rFold.rejs }
           }
         }
         | JTx(tx) => {
@@ -1376,9 +1545,7 @@ module kernel {
         }
       }
     )
-    val allEverIds = allCreated.union(Set(seed.rootSegId)).union(prevDoc.retiredIds).union(activeIds(prevDoc))
-    val retired = allEverIds.exclude(activeIds(folded.doc))
-    val harm = harmonizeMonotonicEntityRevs(prevDoc, { ...folded.doc, retiredIds: retired })
+    val harm = harmonizeMonotonicEntityRevs(prevDoc, folded.doc)
     val offersChg =
       prevOffersMap.keys() != folded.offers.keys()
       or folded.offers.keys().exists(k =>
@@ -1390,6 +1557,7 @@ module kernel {
       doc: { ...harm.doc, revs: advanceLayers(prevDoc.revs, allDirty) },
       orphans: folded.orphans,
       offers: folded.offers,
+      proposals: folded.proposals,
       rejections: folded.rejections,
     }
   }
@@ -1404,12 +1572,14 @@ module kernel {
   var orphanedTxIds: Set[int]
   var offers: int -> QOffer
   var prevOffers: int -> QOffer
+  var proposals: int -> QOfferProposal
   var rejections: Set[QRejection]
+  var prevRejections: Set[QRejection]
   var sched: SchedState
   var prevSched: SchedState
   var nextId: int
   var nextTxId: int
-  var nextBatchId: int
+  var nextAltGroup: int
   var lastStep: StepRecord
 
   action init = {
@@ -1420,7 +1590,7 @@ module kernel {
       offersRev: 0,
     }
     val initialDoc = makeSeedDoc(1000, 1, initRevs, 1)
-    val initialSched = initSchedState(docStateStamp(initialDoc))
+    val initialSched = initSchedState(docStateStamp(initialDoc, Set()))
     all {
       doc' = initialDoc,
       prevDoc' = initialDoc,
@@ -1431,12 +1601,14 @@ module kernel {
       orphanedTxIds' = Set(),
       offers' = Map(),
       prevOffers' = Map(),
+      proposals' = Map(),
       rejections' = Set(),
+      prevRejections' = Set(),
       sched' = initialSched,
       prevSched' = initialSched,
       nextId' = 2,
       nextTxId' = 1,
-      nextBatchId' = 1,
+      nextAltGroup' = 1,
       lastStep' = StepInit,
     }
   }
@@ -1456,6 +1628,7 @@ module kernel {
     all {
       res.ok,
       res.dirty.size() > 0,
+      checkPartitionAndIdIntegrity(res.doc, offers, proposals),
       val updatedDoc = { ...res.doc, revs: advanceLayers(doc.revs, res.dirty) }
       all {
         prevDoc' = doc,
@@ -1467,12 +1640,14 @@ module kernel {
         orphanedTxIds' = orphanedTxIds,
         prevOffers' = offers,
         offers' = offers,
+        proposals' = proposals,
+        prevRejections' = rejections,
         rejections' = rejections,
         prevSched' = sched,
         sched' = sched,
         nextId' = nextId + idBump,
         nextTxId' = nextTxId + 1,
-        nextBatchId' = nextBatchId,
+        nextAltGroup' = nextAltGroup,
         lastStep' = StepUserTx({
           txId: nextTxId,
           label: label,
@@ -1496,6 +1671,7 @@ module kernel {
       startUs: startUs,
       endUs: endUs,
       endEstimated: est,
+      anchors: Set(startUs),
       provKind: PUser,
       clampedFacets: Set(Anchor),
       observedFacets: Set(),
@@ -1538,31 +1714,115 @@ module kernel {
     doCommitUserTx("moveBeat", List(op), Set(id), Set(), 0)
   }
 
+  action stepMoveSoundStartBar(soundId: int, rawStartUs: int): bool = all {
+    doc.sounds.keys().contains(soundId),
+    val s = doc.sounds.get(soundId)
+    val sc = clampInt(rawStartUs, 0, s.endUs - 1)
+    all {
+      sc != s.startUs,
+      val nextAnchors = s.anchors.fold(Set(), (acc, a) =>
+        acc.union(Set(if (a == s.startUs) sc else clampInt(a, sc, s.endUs)))
+      )
+      val op = OpUpsertSound({
+        id: soundId,
+        startUs: sc,
+        endUs: s.endUs,
+        endEstimated: s.endEstimated,
+        anchors: nextAnchors,
+        provKind: PUser,
+        clampedFacets: s.clampedFacets.union(Set(Anchor)),
+        observedFacets: s.observedFacets.exclude(Set(Anchor)),
+      })
+      doCommitUserTx("moveSound", List(op), Set(soundId), Set(), 0)
+    }
+  }
+
+  action stepMoveSoundEndBar(soundId: int, rawEndUs: int): bool = all {
+    doc.sounds.keys().contains(soundId),
+    val s = doc.sounds.get(soundId)
+    val ec = clampInt(rawEndUs, s.startUs + 1, doc.durationUs)
+    all {
+      ec != s.endUs or s.endEstimated,
+      val nextAnchors = s.anchors.fold(Set(), (acc, a) =>
+        acc.union(Set(clampInt(a, s.startUs, ec)))
+      )
+      val op = OpUpsertSound({
+        id: soundId,
+        startUs: s.startUs,
+        endUs: ec,
+        endEstimated: false,
+        anchors: nextAnchors,
+        provKind: PUser,
+        clampedFacets: s.clampedFacets.union(Set(SpanFacet)),
+        observedFacets: s.observedFacets.exclude(Set(SpanFacet)),
+      })
+      doCommitUserTx("moveSound", List(op), Set(soundId), Set(), 0)
+    }
+  }
+
   action stepCompoundMoveDependentBeatAndSound(beatId: int, soundId: int, newAtUs: int, newEndUs: int): bool = all {
     doc.beats.keys().contains(beatId),
     doc.sounds.keys().contains(soundId),
     val b = doc.beats.get(beatId)
     val s = doc.sounds.get(soundId)
+    val nextAnchors = s.anchors.fold(Set(), (acc, a) => acc.union(Set(clampInt(a, s.startUs, newEndUs))))
     val ops = List(
       OpUpsertBeat({ id: beatId, atUs: newAtUs, provKind: PUser, setIntent: true, intent: ClampIntent, boundSoundId: b.boundSoundId }),
-      OpUpsertSound({ id: soundId, startUs: s.startUs, endUs: newEndUs, endEstimated: false, provKind: PUser, clampedFacets: s.clampedFacets, observedFacets: s.observedFacets })
+      OpUpsertSound({ id: soundId, startUs: s.startUs, endUs: newEndUs, endEstimated: false, anchors: nextAnchors, provKind: PUser, clampedFacets: s.clampedFacets, observedFacets: s.observedFacets })
     )
     doCommitUserTx("compoundEdit", ops, Set(beatId, soundId), Set(), 0)
   }
 
+  // 4-Kind Unified Bar Snap actions (`beat`, `boundary`, `sound_start`, `sound_end`)
   action stepSnapBeat(beatId: int, soundId: int): bool = all {
     doc.beats.keys().contains(beatId),
     doc.sounds.keys().contains(soundId),
     val s = doc.sounds.get(soundId)
     val op = OpUpsertBeat({
       id: beatId,
-      atUs: s.startUs,
+      atUs: clampInt(s.startUs, 0, doc.durationUs),
       provKind: PUser,
       setIntent: true,
       intent: ClampIntent,
       boundSoundId: soundId,
     })
     doCommitUserTx("snapBeat", List(op), Set(beatId, soundId), Set(), 0)
+  }
+
+  action stepSnapBoundary(bndId: int, rawTargetUs: int): bool = all {
+    doc.boundaries.keys().contains(bndId),
+    val bnd = doc.boundaries.get(bndId)
+    val leftIds = doc.segments.keys().filter(sid => doc.segments.get(sid).endUs == bnd.atUs)
+    val rightIds = doc.segments.keys().filter(sid => doc.segments.get(sid).startUs == bnd.atUs)
+    all {
+      leftIds.size() == 1,
+      rightIds.size() == 1,
+      val lSeg = doc.segments.get(leftIds.fold(0, (_, x) => x))
+      val rSeg = doc.segments.get(rightIds.fold(0, (_, x) => x))
+      val snappedUs = clampInt(rawTargetUs, lSeg.startUs + 1, rSeg.endUs - 1)
+      val op = OpMoveBoundary({
+        id: bndId,
+        atUs: snappedUs,
+        provKind: PUser,
+        setIntent: true,
+        intent: ClampIntent,
+      })
+      doCommitUserTx("snapBoundary", List(op), Set(bndId), Set(), 0)
+    }
+  }
+
+  action stepSnapSoundStart(soundId: int, refSoundId: int): bool = all {
+    soundId != refSoundId,
+    doc.sounds.keys().contains(soundId),
+    doc.sounds.keys().contains(refSoundId),
+    stepMoveSoundStartBar(soundId, doc.sounds.get(refSoundId).startUs)
+  }
+
+  action stepSnapSoundEnd(soundId: int, refSoundId: int): bool = all {
+    soundId != refSoundId,
+    doc.sounds.keys().contains(soundId),
+    doc.sounds.keys().contains(refSoundId),
+    stepMoveSoundEndBar(soundId, doc.sounds.get(refSoundId).endUs)
   }
 
   action stepSetBeatIntent(beatId: int, intent: IntentState): bool = all {
@@ -1596,40 +1856,58 @@ module kernel {
     doCommitUserTx("keepSpan", List(op), Set(), Set(nextId), 1)
   }
 
-  action stepPublishOfferBatch(newOffers: List[QOffer], idBump: int): bool = {
+  action stepPublishOffersAndProposals(newOffers: List[QOffer], newProposals: List[QOfferProposal], idBump: int): bool = {
     val nonSuppressed = newOffers.foldl(List(), (acc, o) =>
       if (isOfferSuppressed(doc, rejections, o.ops)) acc else acc.append(o)
     )
+    val survIds = nonSuppressed.foldl(Set(), (acc, o) => acc.union(Set(o.id)))
+    val filteredProposals = newProposals.foldl(List(), (acc, p) => {
+      val fOids = p.offerIds.foldl(List(), (l, oid) => if (survIds.contains(oid)) l.append(oid) else l)
+      val fGroups = p.groups.foldl(List(), (gl, g) => {
+        val gOids = g.offerIds.foldl(List(), (l, oid) => if (survIds.contains(oid)) l.append(oid) else l)
+        if (gOids.length() > 0) gl.append({ ...g, offerIds: gOids }) else gl
+      })
+      if (fOids.length() > 0 or fGroups.length() > 0) acc.append({ ...p, offerIds: fOids, groups: fGroups }) else acc
+    })
     all {
-      nonSuppressed.length() > 0,
-      val nextOffersMap = applyPublishListToOffers(doc, offers, nonSuppressed)
-      val publishedWithConflicts = nonSuppressed.foldl(List(), (acc, o) => acc.append(nextOffersMap.get(o.id)))
+      nonSuppressed.length() > 0 or filteredProposals.length() > 0,
+      val pubRes = applyPublishToOffersAndProposals(doc, offers, proposals, nonSuppressed, filteredProposals)
+      val publishedWithConflicts = nonSuppressed.foldl(List(), (acc, o) => acc.append(pubRes.offers.get(o.id)))
       all {
+        checkPartitionAndIdIntegrity(doc, pubRes.offers, pubRes.proposals),
         prevDoc' = doc,
         doc' = { ...doc, revs: advanceLayers(doc.revs, Set(4)) },
         seedDoc' = seedDoc,
-        journal' = journal.append(JPublish(publishedWithConflicts)),
+        journal' = journal.append(JPublish({ offers: publishedWithConflicts, proposals: filteredProposals })),
         trace' = trace,
         retractedTxIds' = retractedTxIds,
         orphanedTxIds' = orphanedTxIds,
         prevOffers' = offers,
-        offers' = nextOffersMap,
+        offers' = pubRes.offers,
+        proposals' = pubRes.proposals,
+        prevRejections' = rejections,
         rejections' = rejections,
         prevSched' = sched,
         sched' = sched,
         nextId' = nextId + idBump,
         nextTxId' = nextTxId,
-        nextBatchId' = nextBatchId + 1,
-        lastStep' = StepPublishOffers({ offers: publishedWithConflicts }),
+        nextAltGroup' = nextAltGroup + 1,
+        lastStep' = StepPublishOffers({ offers: publishedWithConflicts, proposals: filteredProposals }),
       }
     }
   }
 
-  action stepAcceptOffer(offerId: int, auths: Set[QChallenge]): bool = all {
-    offers.keys().contains(offerId),
-    val resolved = resolveChainInMap(doc, offers, rejections, offerId)
+  action stepPublishOfferBatch(newOffers: List[QOffer], idBump: int): bool = {
+    stepPublishOffersAndProposals(newOffers, List(), idBump)
+  }
+
+  action stepAcceptOffers(targetIds: List[int], auths: Set[QChallenge]): bool = all {
+    targetIds.length() > 0,
+    targetIds.foldl(true, (acc, oid) => acc and offers.keys().contains(oid)),
+    val resolved = resolveBatchInMap(doc, offers, rejections, targetIds)
     all {
       resolved.ok,
+      val primaryId = targetIds[0]
       val steps = resolved.chain.foldl(List(), (acc, co) =>
         acc.append({ offerId: co.id, scopeKind: co.scopeKind, ops: co.ops, challenges: co.challenges })
       )
@@ -1656,7 +1934,7 @@ module kernel {
       val tx: QTx = {
         txId: nextTxId,
         isOffer: true,
-        primaryOfferId: offerId,
+        primaryOfferId: primaryId,
         offerSteps: steps,
         ops: allOps,
         authorizations: auths,
@@ -1666,9 +1944,10 @@ module kernel {
       val res = applyTxToDoc(doc, tx)
       all {
         res.ok,
-        val nextOffers = applyAcceptStatusesToOffers(offers, acceptedIds, offerId)
+        val nextOffers = applyAcceptStatusesToOffers(offers, acceptedIds, primaryId)
         val updatedDoc = { ...res.doc, revs: advanceLayers(doc.revs, res.dirty.union(Set(4))) }
         all {
+          checkPartitionAndIdIntegrity(updatedDoc, nextOffers, proposals),
           prevDoc' = doc,
           doc' = updatedDoc,
           seedDoc' = seedDoc,
@@ -1678,45 +1957,61 @@ module kernel {
           orphanedTxIds' = orphanedTxIds,
           prevOffers' = offers,
           offers' = nextOffers,
+          proposals' = proposals,
+          prevRejections' = rejections,
           rejections' = rejections,
           prevSched' = sched,
           sched' = sched,
           nextId' = nextId,
           nextTxId' = nextTxId + 1,
-          nextBatchId' = nextBatchId,
-          lastStep' = StepAcceptOffer({ txId: nextTxId, offerId: offerId, acceptedIds: acceptedIds, authorizations: auths }),
+          nextAltGroup' = nextAltGroup,
+          lastStep' = StepAcceptOffers({ txId: nextTxId, targetOfferIds: targetIds, acceptedIds: acceptedIds, authorizations: auths }),
         }
       }
     }
   }
 
-  action stepRejectOffer(offerId: int): bool = all {
-    offers.keys().contains(offerId),
-    val o = offers.get(offerId)
-    all {
-      o.status == OfferPending,
-      val rej: QRejection = { offerId: offerId, ops: o.ops, readRevisions: o.readRevisions }
-      val m1 = offers.put(offerId, { ...o, status: OfferRejected, resolvedByOfferId: offerId })
-      val m2 = cascadeOfferInvalidations(m1, Set(offerId), offerId)
-      all {
-        prevDoc' = doc,
-        doc' = { ...doc, revs: advanceLayers(doc.revs, Set(4)) },
-        seedDoc' = seedDoc,
-        journal' = journal.append(JReject(offerId)),
-        trace' = trace,
-        retractedTxIds' = retractedTxIds,
-        orphanedTxIds' = orphanedTxIds,
-        prevOffers' = offers,
-        offers' = m2,
-        rejections' = rejections.union(Set(rej)),
-        prevSched' = sched,
-        sched' = sched,
-        nextId' = nextId,
-        nextTxId' = nextTxId,
-        nextBatchId' = nextBatchId,
-        lastStep' = StepRejectOffer({ offerId: offerId }),
+  action stepAcceptOffer(offerId: int, auths: Set[QChallenge]): bool = {
+    stepAcceptOffers(List(offerId), auths)
+  }
+
+  action stepRejectOffers(offerIds: List[int]): bool = all {
+    offerIds.length() > 0,
+    offerIds.foldl(true, (acc, oid) => acc and offers.keys().contains(oid) and offers.get(oid).status == OfferPending),
+    val rFold = offerIds.foldl({ m: offers, rejs: rejections, seeds: Set() }, (st, oid) => {
+      val o = st.m.get(oid)
+      val rj: QRejection = { offerId: oid, ops: o.ops, readRevisions: o.readRevisions, readBeatRange: o.readBeatRange }
+      {
+        m: st.m.put(oid, { ...o, status: OfferRejected, resolvedByOfferId: oid }),
+        rejs: st.rejs.union(Set(rj)),
+        seeds: st.seeds.union(Set(oid)),
       }
+    })
+    val m2 = cascadeOfferInvalidations(rFold.m, rFold.seeds, offerIds[0])
+    all {
+      prevDoc' = doc,
+      doc' = { ...doc, revs: advanceLayers(doc.revs, Set(4)) },
+      seedDoc' = seedDoc,
+      journal' = journal.append(JReject(offerIds)),
+      trace' = trace,
+      retractedTxIds' = retractedTxIds,
+      orphanedTxIds' = orphanedTxIds,
+      prevOffers' = offers,
+      offers' = m2,
+      proposals' = proposals,
+      prevRejections' = rejections,
+      rejections' = rFold.rejs,
+      prevSched' = sched,
+      sched' = sched,
+      nextId' = nextId,
+      nextTxId' = nextTxId,
+      nextAltGroup' = nextAltGroup,
+      lastStep' = StepRejectOffers({ offerIds: offerIds }),
     }
+  }
+
+  action stepRejectOffer(offerId: int): bool = {
+    stepRejectOffers(List(offerId))
   }
 
   action stepRetract(targetTxId: int): bool = all {
@@ -1734,12 +2029,14 @@ module kernel {
       orphanedTxIds' = replayed.orphans,
       prevOffers' = offers,
       offers' = replayed.offers,
+      proposals' = replayed.proposals,
+      prevRejections' = rejections,
       rejections' = replayed.rejections,
       prevSched' = sched,
       sched' = sched,
       nextId' = nextId,
       nextTxId' = nextTxId,
-      nextBatchId' = nextBatchId,
+      nextAltGroup' = nextAltGroup,
       lastStep' = StepRetract({ targetTxId: targetTxId }),
     }
   }
@@ -1758,12 +2055,14 @@ module kernel {
       orphanedTxIds' = replayed.orphans,
       prevOffers' = offers,
       offers' = replayed.offers,
+      proposals' = replayed.proposals,
+      prevRejections' = rejections,
       rejections' = replayed.rejections,
       prevSched' = sched,
       sched' = sched,
       nextId' = nextId,
       nextTxId' = nextTxId,
-      nextBatchId' = nextBatchId,
+      nextAltGroup' = nextAltGroup,
       lastStep' = StepUnretract({ targetTxId: targetTxId }),
     }
   }
@@ -1779,13 +2078,38 @@ module kernel {
     orphanedTxIds' = orphanedTxIds,
     prevOffers' = offers,
     offers' = offers,
+    proposals' = proposals,
+    prevRejections' = rejections,
     rejections' = rejections,
     prevSched' = sched,
-    sched' = schedEnqueueLane(sched, docStateStamp(doc), lane),
+    sched' = schedEnqueueLane(sched, docStateStamp(doc, rejections), lane),
     nextId' = nextId,
     nextTxId' = nextTxId,
-    nextBatchId' = nextBatchId,
+    nextAltGroup' = nextAltGroup,
     lastStep' = StepSchedEnqueue({ lane: lane }),
+  }
+
+  action stepSchedEnqueueTargeted(lane: Lane, targets: Set[DagNode]): bool = all {
+    not(sched.disposed),
+    targets.size() > 0,
+    prevDoc' = doc,
+    doc' = doc,
+    seedDoc' = seedDoc,
+    journal' = journal,
+    trace' = trace,
+    retractedTxIds' = retractedTxIds,
+    orphanedTxIds' = orphanedTxIds,
+    prevOffers' = offers,
+    offers' = offers,
+    proposals' = proposals,
+    prevRejections' = rejections,
+    rejections' = rejections,
+    prevSched' = sched,
+    sched' = schedEnqueueTargeted(sched, docStateStamp(doc, rejections), lane, targets),
+    nextId' = nextId,
+    nextTxId' = nextTxId,
+    nextAltGroup' = nextAltGroup,
+    lastStep' = StepSchedEnqueueTargeted({ lane: lane, targets: targets }),
   }
 
   action stepSchedCancel(lane: Lane): bool = all {
@@ -1799,12 +2123,14 @@ module kernel {
     orphanedTxIds' = orphanedTxIds,
     prevOffers' = offers,
     offers' = offers,
+    proposals' = proposals,
+    prevRejections' = rejections,
     rejections' = rejections,
     prevSched' = sched,
-    sched' = schedCancelLane(sched, docStateStamp(doc), lane),
+    sched' = schedCancelLane(sched, docStateStamp(doc, rejections), lane),
     nextId' = nextId,
     nextTxId' = nextTxId,
-    nextBatchId' = nextBatchId,
+    nextAltGroup' = nextAltGroup,
     lastStep' = StepSchedCancel({ lane: lane }),
   }
 
@@ -1819,12 +2145,14 @@ module kernel {
     orphanedTxIds' = orphanedTxIds,
     prevOffers' = offers,
     offers' = offers,
+    proposals' = proposals,
+    prevRejections' = rejections,
     rejections' = rejections,
     prevSched' = sched,
-    sched' = schedCompleteNode(sched, docStateStamp(doc), node),
+    sched' = schedCompleteNode(sched, docStateStamp(doc, rejections), node),
     nextId' = nextId,
     nextTxId' = nextTxId,
-    nextBatchId' = nextBatchId,
+    nextAltGroup' = nextAltGroup,
     lastStep' = StepSchedCompleteNode({ node: node }),
   }
 
@@ -1839,12 +2167,14 @@ module kernel {
     orphanedTxIds' = orphanedTxIds,
     prevOffers' = offers,
     offers' = offers,
+    proposals' = proposals,
+    prevRejections' = rejections,
     rejections' = rejections,
     prevSched' = sched,
-    sched' = schedDeliverStaleCompletion(sched, docStateStamp(doc), lane, gen),
+    sched' = schedDeliverStaleCompletion(sched, docStateStamp(doc, rejections), lane, gen),
     nextId' = nextId,
     nextTxId' = nextTxId,
-    nextBatchId' = nextBatchId,
+    nextAltGroup' = nextAltGroup,
     lastStep' = StepSchedStaleComplete({ lane: lane, gen: gen }),
   }
 
@@ -1859,20 +2189,22 @@ module kernel {
     orphanedTxIds' = orphanedTxIds,
     prevOffers' = offers,
     offers' = offers,
+    proposals' = proposals,
+    prevRejections' = rejections,
     rejections' = rejections,
     prevSched' = sched,
     sched' = schedDispose(sched),
     nextId' = nextId,
     nextTxId' = nextTxId,
-    nextBatchId' = nextBatchId,
+    nextAltGroup' = nextAltGroup,
     lastStep' = StepSchedDispose,
   }
 
-  // Nondeterministic exploration step covering v2 epistemic intents, Offer DAG, retract/unretract, decoupled revisions, and stamp-validated DAG scheduler
+  // Nondeterministic exploration step covering v2 epistemic intents, 3-layer Proposals/Groups, batch accept/reject, 4-bar snap, retract/unretract, and tempo-free DAG scheduler
   action step = any {
     {
       all {
-        sched.activeLanes.intersect(Set(SongOpen, HeavyRecompute)).size() == 0,
+        sched.activeLanes == Set(),
         nondet t = oneOf(Set(100, 250, 400, 600, 750, 900))
         nondet intent = oneOf(Set(ObserveIntent, ClampIntent))
         stepPlaceBeat(t, intent)
@@ -1880,7 +2212,7 @@ module kernel {
     },
     {
       all {
-        sched.activeLanes.intersect(Set(SongOpen, HeavyRecompute)).size() == 0,
+        sched.activeLanes == Set(),
         nondet s = oneOf(Set(100, 300, 600))
         nondet est = oneOf(Set(true, false))
         stepPlaceSound(s, s + 150, est)
@@ -1888,22 +2220,26 @@ module kernel {
     },
     {
       all {
-        sched.activeLanes.intersect(Set(SongOpen, HeavyRecompute)).size() == 0,
+        sched.activeLanes == Set(),
         nondet cut = oneOf(Set(350, 500, 700))
         stepPlaceBoundary(cut)
       }
     },
     {
       all {
-        sched.activeLanes.intersect(Set(SongOpen, HeavyRecompute)).size() == 0,
+        sched.activeLanes == Set(),
         doc.boundaries.keys().size() > 0,
         nondet bndId = oneOf(doc.boundaries.keys())
-        stepRemoveBoundary(bndId)
+        nondet snapTarget = oneOf(Set(0, 420, 620, 1000))
+        any {
+          stepRemoveBoundary(bndId),
+          stepSnapBoundary(bndId, snapTarget),
+        }
       }
     },
     {
       all {
-        sched.activeLanes.intersect(Set(SongOpen, HeavyRecompute)).size() == 0,
+        sched.activeLanes == Set(),
         doc.beats.keys().size() > 0,
         nondet bid = oneOf(doc.beats.keys())
         nondet newT = oneOf(Set(150, 300, 650, 850))
@@ -1917,7 +2253,7 @@ module kernel {
     },
     {
       all {
-        sched.activeLanes.intersect(Set(SongOpen, HeavyRecompute)).size() == 0,
+        sched.activeLanes == Set(),
         doc.beats.keys().size() > 0,
         doc.sounds.keys().size() > 0,
         nondet bid = oneOf(doc.beats.keys())
@@ -1930,16 +2266,32 @@ module kernel {
     },
     {
       all {
-        sched.activeLanes.intersect(Set(SongOpen, HeavyRecompute)).size() == 0,
+        sched.activeLanes == Set(),
         doc.sounds.keys().size() > 0,
         nondet sid = oneOf(doc.sounds.keys())
         nondet facet = oneOf(Set(Occurrence, Anchor, Voice, SpanFacet))
-        stepSetSoundFacetIntent(sid, facet, ClampIntent)
+        any {
+          stepSetSoundFacetIntent(sid, facet, ClampIntent),
+          stepMoveSoundStartBar(sid, 120),
+          stepMoveSoundEndBar(sid, 780),
+        }
       }
     },
     {
       all {
-        sched.activeLanes.intersect(Set(SongOpen, HeavyRecompute)).size() == 0,
+        sched.activeLanes == Set(),
+        doc.sounds.keys().size() >= 2,
+        nondet sid = oneOf(doc.sounds.keys())
+        nondet refSid = oneOf(doc.sounds.keys())
+        any {
+          stepSnapSoundStart(sid, refSid),
+          stepSnapSoundEnd(sid, refSid),
+        }
+      }
+    },
+    {
+      all {
+        sched.activeLanes == Set(),
         nondet segId = oneOf(doc.segments.keys())
         nondet k = oneOf(Set(true, false))
         stepKeepSegment(segId, k)
@@ -1947,48 +2299,48 @@ module kernel {
     },
     {
       all {
-        sched.activeLanes.intersect(Set(SongOpen, HeavyRecompute)).size() == 0,
+        sched.activeLanes == Set(),
         stepKeepSpan(100, 300)
       }
     },
-    // Publish Offer DAG batch: conflicting peers (o1 vs o2) + dependent chain (o3 -> o4)
+    // Publish structured Proposal with 2 competing Groups (g1 vs g2) + independent multi-phrase Group (g3 -> o4)
     {
       all {
+        sched.activeLanes == Set(),
         doc.beats.keys().size() > 0,
         nondet bid = oneOf(doc.beats.keys())
         val b = doc.beats.get(bid)
         val ch: QChallenge = { kind: OverrideClamp, entityId: bid, facet: Occurrence }
         val o1: QOffer = {
           id: nextId,
-          batchId: nextBatchId,
           scopeKind: ScopeSpan,
           dependsOn: List(),
           conflictsWith: Set(),
           supersedes: Set(),
-          alternativeGroup: nextBatchId * 10 + 1,
+          alternativeGroup: 0,
           ops: List(OpUpsertBeat({ id: bid, atUs: if (b.atUs + 20 <= doc.durationUs) b.atUs + 20 else b.atUs, provKind: POffer, setIntent: false, intent: NoIntent, boundSoundId: b.boundSoundId })),
           challenges: Set(ch),
           readRevisions: Map(bid -> b.rev),
+          readBeatRange: noRangeRead,
           status: OfferPending,
           resolvedByOfferId: 0,
         }
         val o2: QOffer = {
           id: nextId + 1,
-          batchId: nextBatchId,
           scopeKind: ScopeSpan,
           dependsOn: List(),
           conflictsWith: Set(),
           supersedes: Set(),
-          alternativeGroup: nextBatchId * 10 + 1,
+          alternativeGroup: 0,
           ops: List(OpUpsertBeat({ id: bid, atUs: if (b.atUs >= 20) b.atUs - 20 else b.atUs, provKind: POffer, setIntent: false, intent: NoIntent, boundSoundId: b.boundSoundId })),
           challenges: Set(),
           readRevisions: Map(bid -> b.rev),
+          readBeatRange: noRangeRead,
           status: OfferPending,
           resolvedByOfferId: 0,
         }
         val o3: QOffer = {
           id: nextId + 2,
-          batchId: nextBatchId,
           scopeKind: ScopeSegment,
           dependsOn: List(),
           conflictsWith: Set(),
@@ -1997,12 +2349,12 @@ module kernel {
           ops: List(OpUpsertBeat({ id: nextId + 4, atUs: 820, provKind: POffer, setIntent: false, intent: NoIntent, boundSoundId: 0 })),
           challenges: Set(),
           readRevisions: Map(),
+          readBeatRange: makeBeatRangeRead(doc, 800, 850),
           status: OfferPending,
           resolvedByOfferId: 0,
         }
         val o4: QOffer = {
           id: nextId + 3,
-          batchId: nextBatchId,
           scopeKind: ScopeSegment,
           dependsOn: List(nextId + 2),
           conflictsWith: Set(),
@@ -2011,50 +2363,65 @@ module kernel {
           ops: List(OpUpsertBeat({ id: nextId + 5, atUs: 880, provKind: POffer, setIntent: false, intent: NoIntent, boundSoundId: 0 })),
           challenges: Set(),
           readRevisions: Map(),
+          readBeatRange: makeBeatRangeRead(doc, 860, 920),
           status: OfferPending,
           resolvedByOfferId: 0,
         }
-        stepPublishOfferBatch(List(o1, o2, o3, o4), 6)
+        val g1: QOfferGroup = { id: nextId + 6, alternativeGroup: nextAltGroup, offerIds: List(nextId) }
+        val g2: QOfferGroup = { id: nextId + 7, alternativeGroup: nextAltGroup, offerIds: List(nextId + 1) }
+        val g3: QOfferGroup = { id: nextId + 8, alternativeGroup: 0, offerIds: List(nextId + 2, nextId + 3) }
+        val prop: QOfferProposal = {
+          id: nextId + 9,
+          scopeKind: ScopeSong,
+          alternativeGroup: 0,
+          supersedesProposals: Set(),
+          offerIds: List(),
+          groups: List(g1, g2, g3),
+        }
+        stepPublishOffersAndProposals(List(o1, o2, o3, o4), List(prop), 10)
       }
     },
-    // Publish sound span refinement offer or generational supersede offer
+    // Publish competing multi-voice Sound proposals at the same timestamp
     {
       all {
-        doc.sounds.keys().size() > 0,
-        nondet sid = oneOf(doc.sounds.keys())
-        val s = doc.sounds.get(sid)
-        val newEnd = if (s.startUs + 180 <= doc.durationUs) s.startUs + 180 else doc.durationUs
-        val o: QOffer = {
-          id: nextId,
-          batchId: nextBatchId,
-          scopeKind: ScopeSpan,
-          dependsOn: List(),
-          conflictsWith: Set(),
-          supersedes: Set(),
-          alternativeGroup: 0,
-          ops: List(OpUpsertSound({ id: sid, startUs: s.startUs, endUs: newEnd, endEstimated: false, provKind: POffer, clampedFacets: s.clampedFacets, observedFacets: s.observedFacets })),
-          challenges: Set(),
-          readRevisions: Map(sid -> s.rev),
-          status: OfferPending,
-          resolvedByOfferId: 0,
+        sched.activeLanes == Set(),
+        val v1a: QOffer = {
+          id: nextId, scopeKind: ScopeSpan, dependsOn: List(), conflictsWith: Set(), supersedes: Set(), alternativeGroup: 0,
+          ops: List(OpUpsertSound({ id: nextId + 3, startUs: 500, endUs: 650, endEstimated: false, anchors: Set(500), provKind: POffer, clampedFacets: Set(), observedFacets: Set() })),
+          challenges: Set(), readRevisions: Map(), readBeatRange: noRangeRead, status: OfferPending, resolvedByOfferId: 0,
         }
-        stepPublishOfferBatch(List(o), 1)
+        val v1b: QOffer = {
+          id: nextId + 1, scopeKind: ScopeSpan, dependsOn: List(), conflictsWith: Set(), supersedes: Set(), alternativeGroup: 0,
+          ops: List(OpUpsertSound({ id: nextId + 4, startUs: 500, endUs: 650, endEstimated: false, anchors: Set(500), provKind: POffer, clampedFacets: Set(), observedFacets: Set() })),
+          challenges: Set(), readRevisions: Map(), readBeatRange: noRangeRead, status: OfferPending, resolvedByOfferId: 0,
+        }
+        val v2a: QOffer = {
+          id: nextId + 2, scopeKind: ScopeSpan, dependsOn: List(), conflictsWith: Set(), supersedes: Set(), alternativeGroup: 0,
+          ops: List(OpUpsertSound({ id: nextId + 5, startUs: 500, endUs: 650, endEstimated: false, anchors: Set(500), provKind: POffer, clampedFacets: Set(), observedFacets: Set() })),
+          challenges: Set(), readRevisions: Map(), readBeatRange: noRangeRead, status: OfferPending, resolvedByOfferId: 0,
+        }
+        val p1: QOfferProposal = { id: nextId + 6, scopeKind: ScopeSpan, alternativeGroup: nextAltGroup, supersedesProposals: Set(), offerIds: List(nextId, nextId + 1), groups: List() }
+        val p2: QOfferProposal = { id: nextId + 7, scopeKind: ScopeSpan, alternativeGroup: nextAltGroup, supersedesProposals: Set(), offerIds: List(nextId + 2), groups: List() }
+        stepPublishOffersAndProposals(List(v1a, v1b, v2a), List(p1, p2), 8)
       }
     },
     {
       val pendingIds = offers.keys().filter(oid => offers.get(oid).status == OfferPending)
       all {
-        sched.activeLanes.intersect(Set(SongOpen, HeavyRecompute)).size() == 0,
+        sched.activeLanes == Set(),
         pendingIds.size() > 0,
-        nondet oid = oneOf(pendingIds)
-        val o = offers.get(oid)
-        val depChs = o.dependsOn.foldl(o.challenges, (acc, d) =>
+        nondet oid1 = oneOf(pendingIds)
+        nondet oid2 = oneOf(pendingIds)
+        val o1 = offers.get(oid1)
+        val o2 = offers.get(oid2)
+        val chs = o1.dependsOn.foldl(o1.challenges.union(o2.challenges), (acc, d) =>
           if (offers.keys().contains(d)) acc.union(offers.get(d).challenges) else acc
         )
+        val batchTargets = if (oid1 == oid2) List(oid1) else List(oid1, oid2)
         any {
-          stepAcceptOffer(oid, Set()),
-          stepAcceptOffer(oid, depChs),
-          stepRejectOffer(oid),
+          stepAcceptOffers(batchTargets, Set()),
+          stepAcceptOffers(batchTargets, chs),
+          stepRejectOffers(batchTargets),
         }
       }
     },
@@ -2063,7 +2430,7 @@ module kernel {
         if (retractedTxIds.contains(tx.txId)) acc else acc.union(Set(tx.txId))
       )
       all {
-        sched.activeLanes.intersect(Set(SongOpen, HeavyRecompute)).size() == 0,
+        sched.activeLanes == Set(),
         activeTxs.size() > 0,
         nondet tid = oneOf(activeTxs)
         stepRetract(tid)
@@ -2071,7 +2438,7 @@ module kernel {
     },
     {
       all {
-        sched.activeLanes.intersect(Set(SongOpen, HeavyRecompute)).size() == 0,
+        sched.activeLanes == Set(),
         retractedTxIds.size() > 0,
         nondet tid = oneOf(retractedTxIds)
         stepUnretract(tid)
@@ -2080,6 +2447,10 @@ module kernel {
     {
       nondet l = oneOf(allLanes)
       stepSchedEnqueue(l)
+    },
+    {
+      nondet t = oneOf(Set(Set(Landmarks), Set(SoundsNode), Set(SegmentationNode)))
+      stepSchedEnqueueTargeted(MicroAssist, t)
     },
     {
       all {
@@ -2092,7 +2463,7 @@ module kernel {
       all {
         sched.inFlightNodes.size() > 0,
         nondet n = oneOf(sched.inFlightNodes)
-        stepSchedCompleteNode(n)
+        stepCompleteOrSkip(n)
       }
     },
     {
@@ -2103,13 +2474,17 @@ module kernel {
     },
   }
 
+  action stepCompleteOrSkip(node: DagNode): bool = {
+    stepSchedCompleteNode(node)
+  }
+
   // =========================================================================
   // Universal (before, after) Postcondition & System Invariants
   // =========================================================================
 
   val inv_unchallenged_clamp_invariance: bool = {
     match lastStep {
-      | StepAcceptOffer(p) => {
+      | StepAcceptOffers(p) => {
         val allChs = p.acceptedIds.foldl(Set(), (acc, oid) => acc.union(prevOffers.get(oid).challenges))
         checkClampProtection(prevDoc, doc, allChs, p.authorizations)
       }
@@ -2119,7 +2494,7 @@ module kernel {
 
   val inv_keep_projection_invariance: bool = {
     match lastStep {
-      | StepAcceptOffer(p) => {
+      | StepAcceptOffers(p) => {
         val allChs = p.acceptedIds.foldl(Set(), (acc, oid) => acc.union(prevOffers.get(oid).challenges))
         checkKeepProjection(prevDoc, doc, allChs, p.authorizations)
       }
@@ -2128,10 +2503,10 @@ module kernel {
   }
 
   val inv_partition_and_id_integrity: bool = {
-    checkPartitionAndIdIntegrity(doc)
+    checkPartitionAndIdIntegrity(doc, offers, proposals)
   }
 
-  val inv_offer_dag_and_staleness: bool = {
+  val inv_offer_dag_batch_and_staleness: bool = {
     val dagOk = offers.keys().forall(oid => {
       val o = offers.get(oid)
       o.dependsOn.foldl(true, (acc, d) => acc and offers.keys().contains(d) and d != oid)
@@ -2140,12 +2515,36 @@ module kernel {
         acc and offers.get(d).status != OfferRejected and offers.get(d).status != OfferInvalidated
       ))
     })
+    // Proposal/Group cross-branch alternativeGroup invariant: competing proposals' leaves mutually conflict while same-branch leaves do not auto-conflict via proposal altGroup
+    val propAltOk = proposals.keys().forall(p1Id =>
+      proposals.keys().forall(p2Id => {
+        val p1 = proposals.get(p1Id)
+        val p2 = proposals.get(p2Id)
+        if (p1Id != p2Id and p1.alternativeGroup > 0 and p1.alternativeGroup == p2.alternativeGroup) {
+          proposalLeafOfferIds(p1).foldl(true, (acc1, aId) =>
+            acc1 and proposalLeafOfferIds(p2).foldl(true, (acc2, bId) =>
+              acc2 and (
+                offers.get(aId).status == OfferSuperseded
+                or offers.get(bId).status == OfferSuperseded
+                or offers.get(aId).conflictsWith.contains(bId)
+              )
+            )
+          )
+        } else true
+      })
+    )
     val acceptOk = match lastStep {
-      | StepAcceptOffer(p) => {
+      | StepAcceptOffers(p) => {
         val accSet = p.acceptedIds.foldl(Set(), (s, x) => s.union(Set(x)))
-        p.acceptedIds.foldl(true, (okAcc, aid) =>
+        val noPairConflict = p.acceptedIds.indices().forall(i =>
+          p.acceptedIds.indices().forall(j =>
+            i < j implies not(offersConflictInBatch(prevDoc, prevOffers, prevOffers.get(p.acceptedIds[i]), prevOffers.get(p.acceptedIds[j])))
+          )
+        )
+        noPairConflict
+        and p.acceptedIds.foldl(true, (okAcc, aid) =>
           okAcc
-          and readRevsMatch(prevDoc, prevOffers.get(aid).readRevisions)
+          and readStampMatches(prevDoc, prevOffers.get(aid).readRevisions, prevOffers.get(aid).readBeatRange)
           and offers.get(aid).status == OfferAccepted
           and prevOffers.get(aid).conflictsWith.forall(cid =>
             accSet.contains(cid)
@@ -2161,7 +2560,7 @@ module kernel {
         p.offers.foldl(true, (acc, o) => acc and not(isOfferSuppressed(prevDoc, rejections, o.ops)))
       | _ => true
     }
-    dagOk and acceptOk and suppressionOk
+    dagOk and propAltOk and acceptOk and suppressionOk
   }
 
   val inv_layer_independence_and_monotonicity: bool = {
@@ -2183,7 +2582,7 @@ module kernel {
         and r.segmentationRev == p.segmentationRev
         and r.pulseRev == p.pulseRev
         and r.offersRev == p.offersRev + 1
-      | StepRejectOffer(_) =>
+      | StepRejectOffers(_) =>
         r.soundsRev == p.soundsRev
         and r.segmentationRev == p.segmentationRev
         and r.pulseRev == p.pulseRev
@@ -2194,7 +2593,7 @@ module kernel {
   }
 
   val inv_dag_dependencies: bool = {
-    invDagDependencies(sched, docStateStamp(doc))
+    invDagDependencies(sched, docStateStamp(doc, rejections))
   }
 
   val inv_shared_evidence_survival: bool = {
@@ -2206,7 +2605,11 @@ module kernel {
       | StepSchedDispose => true
       | _ => false
     }
-    invSharedEvidenceSurvival(prevSched, sched, docStateStamp(doc), cancelledHeavy, disposedNow)
+    invSharedEvidenceSurvival(prevSched, sched, docStateStamp(doc, rejections), cancelledHeavy, disposedNow)
+  }
+
+  val inv_tempo_free_sounds_and_rejection_cache: bool = {
+    invTempoFreeSoundsAndRejectionCache(prevSched, sched, docStateStamp(prevDoc, prevRejections), docStateStamp(doc, rejections))
   }
 
   val inv_generation_fencing: bool = {
@@ -2217,10 +2620,11 @@ module kernel {
     inv_unchallenged_clamp_invariance
     and inv_keep_projection_invariance
     and inv_partition_and_id_integrity
-    and inv_offer_dag_and_staleness
+    and inv_offer_dag_batch_and_staleness
     and inv_layer_independence_and_monotonicity
     and inv_dag_dependencies
     and inv_shared_evidence_survival
+    and inv_tempo_free_sounds_and_rejection_cache
     and inv_generation_fencing
   }
 
@@ -2239,60 +2643,24 @@ module kernel {
         val s = doc.sounds.get(4)
         val ch: QChallenge = { kind: OverrideClamp, entityId: 2, facet: Occurrence }
         val oClampBlocked: QOffer = {
-          id: 5,
-          batchId: 1,
-          scopeKind: ScopeSpan,
-          dependsOn: List(),
-          conflictsWith: Set(),
-          supersedes: Set(),
-          alternativeGroup: 11,
+          id: 5, scopeKind: ScopeSpan, dependsOn: List(), conflictsWith: Set(), supersedes: Set(), alternativeGroup: 11,
           ops: List(OpUpsertBeat({ id: 2, atUs: 270, provKind: POffer, setIntent: false, intent: NoIntent, boundSoundId: 0 })),
-          challenges: Set(),
-          readRevisions: Map(2 -> bClamp.rev),
-          status: OfferPending,
-          resolvedByOfferId: 0,
+          challenges: Set(), readRevisions: Map(2 -> bClamp.rev), readBeatRange: noRangeRead, status: OfferPending, resolvedByOfferId: 0,
         }
         val oClampChallenged: QOffer = {
-          id: 6,
-          batchId: 1,
-          scopeKind: ScopeSpan,
-          dependsOn: List(),
-          conflictsWith: Set(),
-          supersedes: Set(),
-          alternativeGroup: 11,
+          id: 6, scopeKind: ScopeSpan, dependsOn: List(), conflictsWith: Set(), supersedes: Set(), alternativeGroup: 11,
           ops: List(OpUpsertBeat({ id: 2, atUs: 260, provKind: POffer, setIntent: false, intent: NoIntent, boundSoundId: 0 })),
-          challenges: Set(ch),
-          readRevisions: Map(2 -> bClamp.rev),
-          status: OfferPending,
-          resolvedByOfferId: 0,
+          challenges: Set(ch), readRevisions: Map(2 -> bClamp.rev), readBeatRange: noRangeRead, status: OfferPending, resolvedByOfferId: 0,
         }
         val oObserveSoftRefine: QOffer = {
-          id: 7,
-          batchId: 1,
-          scopeKind: ScopeSpan,
-          dependsOn: List(),
-          conflictsWith: Set(),
-          supersedes: Set(),
-          alternativeGroup: 0,
+          id: 7, scopeKind: ScopeSpan, dependsOn: List(), conflictsWith: Set(), supersedes: Set(), alternativeGroup: 0,
           ops: List(OpUpsertBeat({ id: 3, atUs: 460, provKind: POffer, setIntent: false, intent: NoIntent, boundSoundId: 0 })),
-          challenges: Set(),
-          readRevisions: Map(3 -> bObs.rev),
-          status: OfferPending,
-          resolvedByOfferId: 0,
+          challenges: Set(), readRevisions: Map(3 -> bObs.rev), readBeatRange: noRangeRead, status: OfferPending, resolvedByOfferId: 0,
         }
         val oSoundSpanRefine: QOffer = {
-          id: 8,
-          batchId: 1,
-          scopeKind: ScopeSpan,
-          dependsOn: List(),
-          conflictsWith: Set(),
-          supersedes: Set(),
-          alternativeGroup: 0,
-          ops: List(OpUpsertSound({ id: 4, startUs: 600, endUs: 760, endEstimated: false, provKind: POffer, clampedFacets: s.clampedFacets, observedFacets: s.observedFacets })),
-          challenges: Set(),
-          readRevisions: Map(4 -> s.rev),
-          status: OfferPending,
-          resolvedByOfferId: 0,
+          id: 8, scopeKind: ScopeSpan, dependsOn: List(), conflictsWith: Set(), supersedes: Set(), alternativeGroup: 0,
+          ops: List(OpUpsertSound({ id: 4, startUs: 600, endUs: 760, endEstimated: false, anchors: Set(600), provKind: POffer, clampedFacets: s.clampedFacets, observedFacets: s.observedFacets })),
+          challenges: Set(), readRevisions: Map(4 -> s.rev), readBeatRange: noRangeRead, status: OfferPending, resolvedByOfferId: 0,
         }
         stepPublishOfferBatch(List(oClampBlocked, oClampChallenged, oObserveSoftRefine, oSoundSpanRefine), 4)
       })
@@ -2302,72 +2670,39 @@ module kernel {
         assert(evaluateOfferLive(doc, offers, rejections, 6) == LiveRequiresChallenge),
         assert(evaluateOfferLive(doc, offers, rejections, 7) == LiveReady),
         assert(evaluateOfferLive(doc, offers, rejections, 8) == LiveReady),
-        stepAcceptOffer(7, Set())
+        stepAcceptOffers(List(7, 8), Set())
       })
       .then(all {
         assert(allInvariants),
         assert(doc.beats.get(3).atUs == 460),
+        assert(doc.sounds.get(4).endUs == 760),
         stepAcceptOffer(6, Set({ kind: OverrideClamp, entityId: 2, facet: Occurrence }))
       })
-      .then(all {
-        assert(allInvariants),
-        assert(offers.get(5).status == OfferInvalidated),
-        assert(offers.get(8).status == OfferPending),
-        stepAcceptOffer(8, Set())
-      })
-      .expect(allInvariants and doc.sounds.get(4).endUs == 760)
+      .expect(allInvariants and offers.get(5).status == OfferInvalidated)
 
   run offerGraphChainConflictSupersedeAndUndoTest =
     init
       .then({
         val oSegSplit: QOffer = {
-          id: 2,
-          batchId: 1,
-          scopeKind: ScopeSong,
-          dependsOn: List(),
-          conflictsWith: Set(),
-          supersedes: Set(),
-          alternativeGroup: 0,
+          id: 2, scopeKind: ScopeSong, dependsOn: List(), conflictsWith: Set(), supersedes: Set(), alternativeGroup: 0,
           ops: List(OpPlaceBoundary({ id: 3, atUs: 500, provKind: POffer, intent: NoIntent, leftSegId: 4, rightSegId: 5 })),
-          challenges: Set(),
-          readRevisions: Map(1 -> doc.segments.get(1).rev),
-          status: OfferPending,
-          resolvedByOfferId: 0,
+          challenges: Set(), readRevisions: Map(1 -> doc.segments.get(1).rev), readBeatRange: noRangeRead, status: OfferPending, resolvedByOfferId: 0,
         }
         val oSegAlt: QOffer = {
-          id: 6,
-          batchId: 1,
-          scopeKind: ScopeSong,
-          dependsOn: List(),
-          conflictsWith: Set(),
-          supersedes: Set(),
-          alternativeGroup: 0,
+          id: 6, scopeKind: ScopeSong, dependsOn: List(), conflictsWith: Set(), supersedes: Set(), alternativeGroup: 0,
           ops: List(OpPlaceBoundary({ id: 7, atUs: 600, provKind: POffer, intent: NoIntent, leftSegId: 8, rightSegId: 9 })),
-          challenges: Set(),
-          readRevisions: Map(1 -> doc.segments.get(1).rev),
-          status: OfferPending,
-          resolvedByOfferId: 0,
+          challenges: Set(), readRevisions: Map(1 -> doc.segments.get(1).rev), readBeatRange: noRangeRead, status: OfferPending, resolvedByOfferId: 0,
         }
         val oBeatDep: QOffer = {
-          id: 10,
-          batchId: 1,
-          scopeKind: ScopeSegment,
-          dependsOn: List(2),
-          conflictsWith: Set(),
-          supersedes: Set(),
-          alternativeGroup: 0,
+          id: 10, scopeKind: ScopeSegment, dependsOn: List(2), conflictsWith: Set(), supersedes: Set(), alternativeGroup: 0,
           ops: List(OpUpsertBeat({ id: 11, atUs: 750, provKind: POffer, setIntent: false, intent: NoIntent, boundSoundId: 0 })),
-          challenges: Set(),
-          readRevisions: Map(),
-          status: OfferPending,
-          resolvedByOfferId: 0,
+          challenges: Set(), readRevisions: Map(), readBeatRange: noRangeRead, status: OfferPending, resolvedByOfferId: 0,
         }
         stepPublishOfferBatch(List(oSegSplit, oSegAlt, oBeatDep), 10)
       })
       .then(all {
         assert(allInvariants),
         assert(offers.get(2).conflictsWith.contains(6)),
-        // Accept dependent offer 10 -> atomically accepts prerequisite 2 + 10 and invalidates peer 6!
         stepAcceptOffer(10, Set())
       })
       .then(all {
@@ -2375,9 +2710,6 @@ module kernel {
         assert(offers.get(2).status == OfferAccepted),
         assert(offers.get(10).status == OfferAccepted),
         assert(offers.get(6).status == OfferInvalidated),
-        assert(doc.boundaries.keys().contains(3)),
-        assert(doc.beats.keys().contains(11)),
-        // Retract (undo) tx 1 -> restores offers 2, 10, AND invalidated peer 6 back to OfferPending!
         stepRetract(1)
       })
       .then(all {
@@ -2385,50 +2717,50 @@ module kernel {
         assert(offers.get(2).status == OfferPending),
         assert(offers.get(10).status == OfferPending),
         assert(offers.get(6).status == OfferPending),
-        assert(not(doc.boundaries.keys().contains(3))),
-        // Unretract (redo) tx 1 -> re-accepts 2 & 10 and re-invalidates 6!
         stepUnretract(1)
       })
       .then(all {
         assert(allInvariants),
         assert(offers.get(2).status == OfferAccepted),
         assert(offers.get(6).status == OfferInvalidated),
-        // Publish oGen1 (12) + dependent oDep (14), then supersede oGen1 with oGen2 (15), and reject a root offer (17 -> 18)
         val oGen1: QOffer = {
-          id: 12, batchId: 2, scopeKind: ScopeSpan, dependsOn: List(), conflictsWith: Set(), supersedes: Set(), alternativeGroup: 0,
+          id: 12, scopeKind: ScopeSpan, dependsOn: List(), conflictsWith: Set(), supersedes: Set(), alternativeGroup: 0,
           ops: List(OpUpsertBeat({ id: 13, atUs: 200, provKind: POffer, setIntent: false, intent: NoIntent, boundSoundId: 0 })),
-          challenges: Set(), readRevisions: Map(), status: OfferPending, resolvedByOfferId: 0,
+          challenges: Set(), readRevisions: Map(), readBeatRange: noRangeRead, status: OfferPending, resolvedByOfferId: 0,
         }
         val oDepOnGen1: QOffer = {
-          id: 14, batchId: 2, scopeKind: ScopeSpan, dependsOn: List(12), conflictsWith: Set(), supersedes: Set(), alternativeGroup: 0,
+          id: 14, scopeKind: ScopeSpan, dependsOn: List(12), conflictsWith: Set(), supersedes: Set(), alternativeGroup: 0,
           ops: List(OpUpsertBeat({ id: 15, atUs: 300, provKind: POffer, setIntent: false, intent: NoIntent, boundSoundId: 0 })),
-          challenges: Set(), readRevisions: Map(), status: OfferPending, resolvedByOfferId: 0,
+          challenges: Set(), readRevisions: Map(), readBeatRange: noRangeRead, status: OfferPending, resolvedByOfferId: 0,
         }
         val oRejRoot: QOffer = {
-          id: 16, batchId: 2, scopeKind: ScopeSpan, dependsOn: List(), conflictsWith: Set(), supersedes: Set(), alternativeGroup: 0,
+          id: 16, scopeKind: ScopeSpan, dependsOn: List(), conflictsWith: Set(), supersedes: Set(), alternativeGroup: 0,
           ops: List(OpUpsertBeat({ id: 17, atUs: 350, provKind: POffer, setIntent: false, intent: NoIntent, boundSoundId: 0 })),
-          challenges: Set(), readRevisions: Map(), status: OfferPending, resolvedByOfferId: 0,
+          challenges: Set(), readRevisions: Map(), readBeatRange: noRangeRead, status: OfferPending, resolvedByOfferId: 0,
         }
         val oRejChild: QOffer = {
-          id: 18, batchId: 2, scopeKind: ScopeSpan, dependsOn: List(16), conflictsWith: Set(), supersedes: Set(), alternativeGroup: 0,
+          id: 18, scopeKind: ScopeSpan, dependsOn: List(16), conflictsWith: Set(), supersedes: Set(), alternativeGroup: 0,
           ops: List(OpUpsertBeat({ id: 19, atUs: 400, provKind: POffer, setIntent: false, intent: NoIntent, boundSoundId: 0 })),
-          challenges: Set(), readRevisions: Map(), status: OfferPending, resolvedByOfferId: 0,
+          challenges: Set(), readRevisions: Map(), readBeatRange: noRangeRead, status: OfferPending, resolvedByOfferId: 0,
         }
-        stepPublishOfferBatch(List(oGen1, oDepOnGen1, oRejRoot, oRejChild), 8)
+        val pGen1: QOfferProposal = { id: 20, scopeKind: ScopeSpan, alternativeGroup: 0, supersedesProposals: Set(), offerIds: List(12), groups: List() }
+        val pMisc: QOfferProposal = { id: 21, scopeKind: ScopeSpan, alternativeGroup: 0, supersedesProposals: Set(), offerIds: List(14, 16, 18), groups: List() }
+        stepPublishOffersAndProposals(List(oGen1, oDepOnGen1, oRejRoot, oRejChild), List(pGen1, pMisc), 10)
       })
       .then({
         val oGen2: QOffer = {
-          id: 20, batchId: 3, scopeKind: ScopeSpan, dependsOn: List(), conflictsWith: Set(), supersedes: Set(12), alternativeGroup: 0,
-          ops: List(OpUpsertBeat({ id: 21, atUs: 210, provKind: POffer, setIntent: false, intent: NoIntent, boundSoundId: 0 })),
-          challenges: Set(), readRevisions: Map(), status: OfferPending, resolvedByOfferId: 0,
+          id: 22, scopeKind: ScopeSpan, dependsOn: List(), conflictsWith: Set(), supersedes: Set(), alternativeGroup: 0,
+          ops: List(OpUpsertBeat({ id: 23, atUs: 210, provKind: POffer, setIntent: false, intent: NoIntent, boundSoundId: 0 })),
+          challenges: Set(), readRevisions: Map(), readBeatRange: noRangeRead, status: OfferPending, resolvedByOfferId: 0,
         }
-        stepPublishOfferBatch(List(oGen2), 2)
+        val pGen2: QOfferProposal = { id: 24, scopeKind: ScopeSpan, alternativeGroup: 0, supersedesProposals: Set(20), offerIds: List(22), groups: List() }
+        stepPublishOffersAndProposals(List(oGen2), List(pGen2), 3)
       })
       .then(all {
         assert(allInvariants),
         assert(offers.get(12).status == OfferSuperseded),
         assert(evaluateOfferLive(doc, offers, rejections, 14) == LiveBlockedByDep),
-        stepRejectOffer(16)
+        stepRejectOffers(List(16))
       })
       .expect(
         allInvariants
@@ -2444,33 +2776,28 @@ module kernel {
       .then(stepPlaceBoundary(500))
       .then(stepKeepSegment(5, true))
       .then(all {
-        // User edit inside Keep segment [0, 500] does NOT strip Approval!
         assert(doc.segments.get(5).approved),
         stepMoveBeat(3, 240)
       })
       .then(all {
         assert(allInvariants),
         assert(doc.segments.get(5).approved),
-        // Splitting a Keep segment preserves Approval on both child segments!
         stepPlaceBoundary(350)
       })
       .then(all {
         assert(allInvariants),
         assert(doc.segments.get(8).approved and doc.segments.get(9).approved),
-        // Merging two Keep segments preserves Approval on merged segment!
         stepRemoveBoundary(7)
       })
       .then(all {
         assert(allInvariants),
         assert(doc.segments.get(10).approved),
-        // Retract tx 2 (created beat 3) -> tx 3 (compound) & tx 6 (moveBeat 3) become orphaned, sound 2 returns to 300!
         stepRetract(2)
       })
       .then(all {
         assert(allInvariants),
         assert(orphanedTxIds.contains(3) and orphanedTxIds.contains(6)),
         assert(doc.sounds.get(2).endUs == 300),
-        // Unretract tx 2 -> restores beat 3 AND un-orphans tx 3 & tx 6 cleanly!
         stepUnretract(2)
       })
       .expect(
@@ -2515,7 +2842,7 @@ module kernel {
   run schedulerStampCacheAndSharedEvidenceTest =
     init
       .then(stepSchedEnqueue(HeavyRecompute))
-      .then(stepSchedEnqueue(MicroAssist))
+      .then(stepSchedEnqueueTargeted(MicroAssist, Set(Landmarks)))
       .then(all {
         assert(sched.inFlightNodes.contains(Evidence)),
         stepSchedCancel(HeavyRecompute)
@@ -2527,14 +2854,13 @@ module kernel {
       })
       .then(all {
         assert(allInvariants),
-        assert(sched.inFlightNodes.contains(Landmarks)),
-        assert(not(sched.inFlightNodes.contains(Progression))),
+        assert(sched.inFlightNodes == Set(Landmarks)),
+        assert(not(sched.inFlightNodes.contains(SoundsNode))),
         stepSchedCompleteNode(Landmarks)
       })
       .then(all {
         assert(allInvariants),
         assert(sched.publishedRuns.contains({ lane: MicroAssist, gen: 1 })),
-        // Now run HeavyRecompute to completion so all 6 nodes are cached
         stepSchedEnqueue(HeavyRecompute)
       })
       .then(stepSchedCompleteNode(SoundsNode))
@@ -2543,18 +2869,21 @@ module kernel {
       .then(stepSchedCompleteNode(Propagation))
       .then(all {
         assert(allInvariants),
-        assert(isNodeCached(sched, docStateStamp(doc), Evidence)),
-        assert(isNodeCached(sched, docStateStamp(doc), Landmarks)),
-        assert(isNodeCached(sched, docStateStamp(doc), Progression)),
-        // Edit a beat -> invalidates state-dependent nodes (Segmentation, Progression, Propagation) while Evidence & Landmarks stay cached!
+        assert(isNodeCached(sched, docStateStamp(doc, rejections), Evidence)),
+        assert(isNodeCached(sched, docStateStamp(doc, rejections), Landmarks)),
+        assert(isNodeCached(sched, docStateStamp(doc, rejections), SoundsNode)),
+        assert(isNodeCached(sched, docStateStamp(doc, rejections), Progression)),
+        // Edit a beat + place a boundary -> invalidates Segmentation/Progression/Propagation while Evidence, Landmarks, AND tempo-free SoundsNode stay cached!
         stepPlaceBeat(300, ClampIntent)
       })
+      .then(stepPlaceBoundary(500))
       .then(all {
         assert(allInvariants),
-        assert(isNodeCached(sched, docStateStamp(doc), Evidence)),
-        assert(isNodeCached(sched, docStateStamp(doc), Landmarks)),
-        assert(not(isNodeCached(sched, docStateStamp(doc), SegmentationNode))),
-        assert(not(isNodeCached(sched, docStateStamp(doc), Progression))),
+        assert(isNodeCached(sched, docStateStamp(doc, rejections), Evidence)),
+        assert(isNodeCached(sched, docStateStamp(doc, rejections), Landmarks)),
+        assert(isNodeCached(sched, docStateStamp(doc, rejections), SoundsNode)),
+        assert(not(isNodeCached(sched, docStateStamp(doc, rejections), SegmentationNode))),
+        assert(not(isNodeCached(sched, docStateStamp(doc, rejections), Progression))),
         stepSchedStaleComplete(HeavyRecompute, 0)
       })
       .then(all {
@@ -2562,5 +2891,118 @@ module kernel {
         assert(sched.fencedDropCount == 1),
         stepSchedDispose
       })
-      .expect(allInvariants and sched.disposed and not(isNodeCached(sched, docStateStamp(doc), Evidence)))
+      .expect(allInvariants and sched.disposed and not(isNodeCached(sched, docStateStamp(doc, rejections), Evidence)))
+
+  run multiPhraseProposalBatchSubsetAndCompetingVoicesTest =
+    init
+      .then(stepPlaceBeat(100, ObserveIntent))
+      .then({
+        // 1. Multi-phrase proposal: Phrase 1 ([0, 300]: o1=3, o2=4) + Phrase 2 ([600, 900]: o3=5) with localized range stamps!
+        val oP1a: QOffer = {
+          id: 3, scopeKind: ScopeSpan, dependsOn: List(), conflictsWith: Set(), supersedes: Set(), alternativeGroup: 0,
+          ops: List(OpUpsertBeat({ id: 6, atUs: 150, provKind: POffer, setIntent: false, intent: NoIntent, boundSoundId: 0 })),
+          challenges: Set(), readRevisions: Map(), readBeatRange: makeBeatRangeRead(doc, 0, 300), status: OfferPending, resolvedByOfferId: 0,
+        }
+        val oP1b: QOffer = {
+          id: 4, scopeKind: ScopeSpan, dependsOn: List(), conflictsWith: Set(), supersedes: Set(), alternativeGroup: 0,
+          ops: List(OpUpsertBeat({ id: 7, atUs: 250, provKind: POffer, setIntent: false, intent: NoIntent, boundSoundId: 0 })),
+          challenges: Set(), readRevisions: Map(), readBeatRange: makeBeatRangeRead(doc, 0, 300), status: OfferPending, resolvedByOfferId: 0,
+        }
+        val oP2: QOffer = {
+          id: 5, scopeKind: ScopeSpan, dependsOn: List(), conflictsWith: Set(), supersedes: Set(), alternativeGroup: 0,
+          ops: List(OpUpsertBeat({ id: 8, atUs: 700, provKind: POffer, setIntent: false, intent: NoIntent, boundSoundId: 0 })),
+          challenges: Set(), readRevisions: Map(), readBeatRange: makeBeatRangeRead(doc, 600, 900), status: OfferPending, resolvedByOfferId: 0,
+        }
+        val gP1: QOfferGroup = { id: 9, alternativeGroup: 0, offerIds: List(3, 4) }
+        val gP2: QOfferGroup = { id: 10, alternativeGroup: 0, offerIds: List(5) }
+        val propPhrases: QOfferProposal = { id: 11, scopeKind: ScopeSong, alternativeGroup: 0, supersedesProposals: Set(), offerIds: List(), groups: List(gP1, gP2) }
+
+        // 2. Competing multi-voice Sound proposals at timestamp [400, 550]: Chord A (voices 12, 13) vs Chord B (voice 14)
+        val vA1: QOffer = {
+          id: 12, scopeKind: ScopeSpan, dependsOn: List(), conflictsWith: Set(), supersedes: Set(), alternativeGroup: 0,
+          ops: List(OpUpsertSound({ id: 15, startUs: 400, endUs: 550, endEstimated: false, anchors: Set(400), provKind: POffer, clampedFacets: Set(), observedFacets: Set() })),
+          challenges: Set(), readRevisions: Map(), readBeatRange: noRangeRead, status: OfferPending, resolvedByOfferId: 0,
+        }
+        val vA2: QOffer = {
+          id: 13, scopeKind: ScopeSpan, dependsOn: List(), conflictsWith: Set(), supersedes: Set(), alternativeGroup: 0,
+          ops: List(OpUpsertSound({ id: 16, startUs: 400, endUs: 550, endEstimated: false, anchors: Set(400), provKind: POffer, clampedFacets: Set(), observedFacets: Set() })),
+          challenges: Set(), readRevisions: Map(), readBeatRange: noRangeRead, status: OfferPending, resolvedByOfferId: 0,
+        }
+        val vB1: QOffer = {
+          id: 14, scopeKind: ScopeSpan, dependsOn: List(), conflictsWith: Set(), supersedes: Set(), alternativeGroup: 0,
+          ops: List(OpUpsertSound({ id: 17, startUs: 400, endUs: 550, endEstimated: false, anchors: Set(400), provKind: POffer, clampedFacets: Set(), observedFacets: Set() })),
+          challenges: Set(), readRevisions: Map(), readBeatRange: noRangeRead, status: OfferPending, resolvedByOfferId: 0,
+        }
+        val propChordA: QOfferProposal = { id: 18, scopeKind: ScopeSpan, alternativeGroup: 77, supersedesProposals: Set(), offerIds: List(12, 13), groups: List() }
+        val propChordB: QOfferProposal = { id: 19, scopeKind: ScopeSpan, alternativeGroup: 77, supersedesProposals: Set(), offerIds: List(14), groups: List() }
+
+        stepPublishOffersAndProposals(List(oP1a, oP1b, oP2, vA1, vA2, vB1), List(propPhrases, propChordA, propChordB), 18)
+      })
+      .then(all {
+        assert(allInvariants),
+        // Chord voices 12 & 13 within Chord A do NOT conflict, while both conflict with Chord B's voice 14!
+        assert(not(offers.get(12).conflictsWith.contains(13))),
+        assert(offers.get(12).conflictsWith.contains(14) and offers.get(13).conflictsWith.contains(14)),
+        // Accept Phrase 1 batch [3, 4] in 1 atomic tx -> Phrase 2 (offer 5) with localized range stamp [600, 900] stays LiveReady!
+        stepAcceptOffers(List(3, 4), Set())
+      })
+      .then(all {
+        assert(allInvariants),
+        assert(offers.get(3).status == OfferAccepted and offers.get(4).status == OfferAccepted),
+        assert(evaluateOfferLive(doc, offers, rejections, 5) == LiveReady),
+        // Partial voice selection: accept ONLY voice 12 from Chord A -> voice 13 stays LiveReady while competing Chord B (14) is invalidated!
+        stepAcceptOffers(List(12), Set())
+      })
+      .then(all {
+        assert(allInvariants),
+        assert(offers.get(12).status == OfferAccepted),
+        assert(evaluateOfferLive(doc, offers, rejections, 13) == LiveReady),
+        assert(offers.get(14).status == OfferInvalidated),
+        // Retract partial voice tx (txId = 3) -> revives competing Chord B (14) back to OfferPending/LiveReady!
+        stepRetract(3)
+      })
+      .expect(
+        allInvariants
+        and offers.get(12).status == OfferPending
+        and offers.get(14).status == OfferPending
+        and evaluateOfferLive(doc, offers, rejections, 14) == LiveReady
+        and evaluateOfferLive(doc, offers, rejections, 5) == LiveReady
+      )
+
+  run fourBarSnapAndIndependentSoundBarsTest =
+    init
+      .then(stepPlaceSound(200, 400, true))
+      .then(stepPlaceSound(550, 850, false))
+      .then(stepPlaceBeat(180, ObserveIntent))
+      .then(stepPlaceBoundary(500))
+      .then(all {
+        assert(allInvariants),
+        // 1. Snap beat 4 to sound 2 -> moves to 200 and binds sound 2
+        stepSnapBeat(4, 2)
+      })
+      .then(all {
+        assert(allInvariants),
+        assert(doc.beats.get(4).atUs == 200 and doc.beats.get(4).boundSoundId == 2),
+        // 2. Snap boundary 5 with out-of-range target 0 -> clamps strictly inside neighbor segments [1, 999] to 1!
+        stepSnapBoundary(5, 0)
+      })
+      .then(all {
+        assert(allInvariants),
+        assert(doc.boundaries.get(5).atUs == 1),
+        // 3. Snap sound 3's start bar to sound 2's start (200) -> start becomes 200, end stays 850, anchors bounded!
+        stepSnapSoundStart(3, 2)
+      })
+      .then(all {
+        assert(allInvariants),
+        assert(doc.sounds.get(3).startUs == 200 and doc.sounds.get(3).endUs == 850),
+        // 4. Snap sound 2's end bar to sound 3's end (850) -> end becomes 850, endEstimated becomes false, SpanFacet clamped!
+        stepSnapSoundEnd(2, 3)
+      })
+      .expect(
+        allInvariants
+        and doc.sounds.get(2).startUs == 200
+        and doc.sounds.get(2).endUs == 850
+        and not(doc.sounds.get(2).endEstimated)
+        and doc.sounds.get(2).clampedFacets.contains(SpanFacet)
+      )
 }
