@@ -647,12 +647,28 @@ describe("Ensomi v2 4-Pillar Calculation Kernel (Stage 1)", () => {
     assert.equal(s.setIntent({ kind: "beat", id: b1.id, intent: "observe" }).trigger.reason, "set_intent");
     assert.equal(s.clearIntent({ kind: "beat", id: b1.id }).trigger.reason, "clear_intent");
 
-    const [trigOffer1, trigOffer2] = s.publishOffers([
+    const [trigOffer1, trigOffer2, trigOfferMicro] = s.publishOffers([
       { id: entityId("offer", "to1"), readStamp: { layers: {}, entities: {} }, delta: { ops: [{ kind: "upsert_beat", id: entityId("beat", "bt1"), atUs: us(160_000) }] } },
       { id: entityId("offer", "to2"), readStamp: { layers: {}, entities: {} }, delta: { ops: [{ kind: "upsert_beat", id: entityId("beat", "bt2"), atUs: us(180_000) }] } },
+      { id: entityId("offer", "to_micro"), lane: "micro_assist", readStamp: { layers: {}, entities: {} }, delta: { ops: [{ kind: "upsert_sound", id: entityId("sound", "s_micro_rej"), startUs: us(190_000), endUs: us(210_000), endKind: "estimated", anchors: [{ role: "transient_attack", atUs: us(190_000) }] }] } },
     ]);
     assert.equal(s.acceptOffers([trigOffer1!.id]).trigger.reason, "accept_offers");
-    assert.equal(s.rejectOffers([trigOffer2!.id]).trigger.reason, "reject_offers");
+    const rejHeavy = s.rejectOffers([trigOffer2!.id]);
+    assert.equal(rejHeavy.trigger.reason, "reject_offers");
+    assert.equal(rejHeavy.trigger.lane, "heavy_recompute");
+    const rejMicro = s.rejectOffers([trigOfferMicro!.id]);
+    assert.equal(rejMicro.trigger.lane, "micro_assist", "rejecting micro_assist offers must emit micro_assist trigger lane");
+
+    // Transitive suppression pruning: if prerequisite o_sup_prereq matches suppressedRejections (bt2 at 180_000), dependent o_sup_dep is cleanly pruned without crashing verifyOfferDag!
+    const prunedProps = s.publishProposals([{
+      id: entityId("offer_proposal", "prop_sup_chain"),
+      scope: { kind: "span", range: rangeUs(170_000, 220_000) },
+      offers: [
+        { id: entityId("offer", "o_sup_prereq"), delta: { ops: [{ kind: "upsert_beat", id: entityId("beat", "bt2"), atUs: us(180_000) }] } },
+        { id: entityId("offer", "o_sup_dep"), dependsOn: [entityId("offer", "o_sup_prereq")], delta: { ops: [{ kind: "upsert_beat", id: entityId("beat", "bt_dep"), atUs: us(205_000) }] } },
+      ],
+    }]);
+    assert.equal(prunedProps.length, 0);
     assert.ok(observedTriggers.some((t) => t.reason === "accept_offers") && observedTriggers.some((t) => t.reason === "reject_offers"));
     unsubTrig();
   });
@@ -824,7 +840,11 @@ describe("Ensomi v2 4-Pillar Calculation Kernel (Stage 1)", () => {
     assert.equal(s.scheduler.hasCachedNode("sounds", "10-20"), true, "Beat/Boundary edits must leave sounds cache warm");
     assert.equal(s.scheduler.hasCachedNode("segmentation", "10-20"), false);
     assert.equal(s.scheduler.hasCachedNode("progression", "10-20"), false);
+    assert.equal(s.scheduler.hasCachedNode("segmentation", "30-40"), true, "un-kept boundary split at 16s must NOT invalidate disjoint segmentation cache via ctx.kept");
     assert.equal(s.scheduler.hasCachedNode("progression", "30-40"), true);
+    const extraKeep = s.keep({ kind: "span", startUs: us(4_000_000), endUs: us(5_000_000) });
+    assert.equal(s.scheduler.hasCachedNode("segmentation", "30-40"), false, "adding a new Keep region must invalidate cached nodes that read ctx.kept");
+    s.free({ kind: "span", spanId: extraKeep.id });
 
     const rerunA = await s.scheduler.schedule({ lane: "heavy_recompute", scope: scopeA, scopeKey: "10-20" });
     assert.equal(soundsRuns, 2, "sounds was NOT re-executed after Beat/Boundary edits");

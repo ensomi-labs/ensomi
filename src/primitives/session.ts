@@ -620,16 +620,20 @@ export function createKernelSession(options: KernelSessionOptions) {
     publishOffers(inputs: readonly PublishOfferInput[]): readonly Offer[] {
       const st = store.state;
       let counter = st.nextEntityCounter;
-      const records: PublishedOfferRecord[] = [];
+      const rawRecords: PublishedOfferRecord[] = [];
+      const suppressedIds = new Set<OfferId>();
       for (const inp of inputs) {
         const oid = inp.id !== undefined ? ((counter = bumpEntityCounter(counter, inp.id)), inp.id) : entityId("offer", `e${counter++}`);
         counter = bumpCounterForOps(counter, inp.delta.ops);
-        if (isOfferSuppressed(inp.delta.ops, st)) continue;
+        if (isOfferSuppressed(inp.delta.ops, st)) {
+          suppressedIds.add(oid);
+          continue;
+        }
         const scope = normalizeOfferScope(st.audio, inp.scope);
         const autoSup = inp.supersedeSameScope === true
           ? Array.from(st.offers.values()).filter((p) => p.status === "pending" && p.scope.kind === scope.kind && p.scope.range.startUs === scope.range.startUs && p.scope.range.endUs === scope.range.endUs).map((p) => p.id)
           : [];
-        records.push({
+        rawRecords.push({
           id: oid, scope, lane: inp.lane ?? "heavy_recompute", delta: inp.delta, readStamp: inp.readStamp,
           dependsOn: [...(inp.dependsOn ?? [])], conflictsWith: [...(inp.conflictsWith ?? [])],
           supersedes: Array.from(new Set([...(inp.supersedes ?? []), ...autoSup])), challenges: [...(inp.challenges ?? [])],
@@ -637,6 +641,22 @@ export function createKernelSession(options: KernelSessionOptions) {
           ...(inp.summary !== undefined ? { summary: inp.summary } : {}),
         });
       }
+      if (suppressedIds.size > 0) {
+        for (let changed = true; changed; ) {
+          changed = false;
+          for (const rec of rawRecords) {
+            if (!suppressedIds.has(rec.id) && rec.dependsOn.some((d) => suppressedIds.has(d))) {
+              suppressedIds.add(rec.id);
+              changed = true;
+            }
+          }
+        }
+      }
+      const records = suppressedIds.size > 0
+        ? rawRecords
+            .filter((r) => !suppressedIds.has(r.id))
+            .map((r) => ({ ...r, conflictsWith: r.conflictsWith.filter((c) => !suppressedIds.has(c)), supersedes: r.supersedes.filter((s) => !suppressedIds.has(s)) }))
+        : rawRecords;
       if (records.length === 0) return [];
       const { state: next, published } = applyPublishOffersRecords(st, records, undefined, counter);
       commitNextState(next);
@@ -646,18 +666,22 @@ export function createKernelSession(options: KernelSessionOptions) {
     publishProposals(drafts: readonly ProposalDraft[], defaultReadStamp?: ReadStamp): readonly OfferProposal[] {
       const st = store.state;
       let counter = st.nextEntityCounter;
-      const records: PublishedOfferRecord[] = [];
-      const proposals: OfferProposal[] = [];
+      const rawRecords: PublishedOfferRecord[] = [];
+      const suppressedIds = new Set<OfferId>();
+      const rawProposals: Array<{ proposal: OfferProposal; hadDrafts: boolean }> = [];
 
       const compileOfferDraft = (inp: OfferDraft, lane: SignalLane, defaultScope: OfferScope, fallbackStamp: ReadStamp): OfferId | null => {
         const oid = inp.id !== undefined ? ((counter = bumpEntityCounter(counter, inp.id)), inp.id) : entityId("offer", `e${counter++}`);
         counter = bumpCounterForOps(counter, inp.delta.ops);
-        if (isOfferSuppressed(inp.delta.ops, st)) return null;
+        if (isOfferSuppressed(inp.delta.ops, st)) {
+          suppressedIds.add(oid);
+          return null;
+        }
         const scope = inp.scope ?? defaultScope;
         const autoSup = inp.supersedeSameScope === true
           ? Array.from(st.offers.values()).filter((p) => p.status === "pending" && p.scope.kind === scope.kind && p.scope.range.startUs === scope.range.startUs && p.scope.range.endUs === scope.range.endUs).map((p) => p.id)
           : [];
-        records.push({
+        rawRecords.push({
           id: oid,
           scope,
           lane,
@@ -704,6 +728,12 @@ export function createKernelSession(options: KernelSessionOptions) {
         };
       };
 
+      const proposalHasPendingLeaf = (p: OfferProposal): boolean => {
+        const checkGroup = (g: OfferGroup): boolean =>
+          g.offerIds.some((id) => st.offers.get(id)?.status === "pending") || (g.groups ?? []).some(checkGroup);
+        return p.offerIds.some((id) => st.offers.get(id)?.status === "pending") || p.groups.some(checkGroup);
+      };
+
       for (const draft of drafts) {
         const pid = draft.id !== undefined ? ((counter = bumpEntityCounter(counter, draft.id)), draft.id) : entityId("offer_proposal", `e${counter++}`);
         const lane: SignalLane = draft.lane ?? "heavy_recompute";
@@ -727,21 +757,63 @@ export function createKernelSession(options: KernelSessionOptions) {
 
         const autoSupProps: OfferProposalId[] = draft.supersedeSameScope === true
           ? Array.from(st.offerProposals.values())
-              .filter((p) => p.scope.kind === propScope.kind && p.scope.range.startUs === propScope.range.startUs && p.scope.range.endUs === propScope.range.endUs)
+              .filter((p) => p.scope.kind === propScope.kind && p.scope.range.startUs === propScope.range.startUs && p.scope.range.endUs === propScope.range.endUs && proposalHasPendingLeaf(p))
               .map((p) => p.id)
           : [];
         const supersedesProposals = Array.from(new Set([...(draft.supersedesProposals ?? []), ...autoSupProps]));
 
-        proposals.push({
-          id: pid,
-          lane,
-          scope: propScope,
-          offerIds,
-          groups,
-          ...(draft.summary !== undefined ? { summary: draft.summary } : {}),
-          ...(draft.alternativeGroup !== undefined ? { alternativeGroup: draft.alternativeGroup } : {}),
-          ...(supersedesProposals.length > 0 ? { supersedesProposals } : {}),
+        rawProposals.push({
+          hadDrafts,
+          proposal: {
+            id: pid,
+            lane,
+            scope: propScope,
+            offerIds,
+            groups,
+            ...(draft.summary !== undefined ? { summary: draft.summary } : {}),
+            ...(draft.alternativeGroup !== undefined ? { alternativeGroup: draft.alternativeGroup } : {}),
+            ...(supersedesProposals.length > 0 ? { supersedesProposals } : {}),
+          },
         });
+      }
+
+      if (suppressedIds.size > 0) {
+        for (let changed = true; changed; ) {
+          changed = false;
+          for (const rec of rawRecords) {
+            if (!suppressedIds.has(rec.id) && rec.dependsOn.some((d) => suppressedIds.has(d))) {
+              suppressedIds.add(rec.id);
+              changed = true;
+            }
+          }
+        }
+      }
+      const records = suppressedIds.size > 0
+        ? rawRecords
+            .filter((r) => !suppressedIds.has(r.id))
+            .map((r) => ({ ...r, conflictsWith: r.conflictsWith.filter((c) => !suppressedIds.has(c)), supersedes: r.supersedes.filter((s) => !suppressedIds.has(s)) }))
+        : rawRecords;
+
+      const pruneGroup = (g: OfferGroup): OfferGroup | null => {
+        const nextOfferIds = g.offerIds.filter((id) => !suppressedIds.has(id));
+        const nextChildGroups = (g.groups ?? []).map(pruneGroup).filter((cg): cg is OfferGroup => cg !== null);
+        if (nextOfferIds.length === 0 && nextChildGroups.length === 0 && (g.offerIds.length > 0 || (g.groups?.length ?? 0) > 0)) {
+          return null;
+        }
+        const { groups: _oldGroups, ...rest } = g;
+        return { ...rest, offerIds: nextOfferIds, ...(nextChildGroups.length > 0 ? { groups: nextChildGroups } : {}) };
+      };
+
+      const proposals: OfferProposal[] = [];
+      for (const { proposal, hadDrafts } of rawProposals) {
+        if (suppressedIds.size === 0) {
+          proposals.push(proposal);
+          continue;
+        }
+        const nextOfferIds = proposal.offerIds.filter((id) => !suppressedIds.has(id));
+        const nextGroups = proposal.groups.map(pruneGroup).filter((g): g is OfferGroup => g !== null);
+        if (hadDrafts && nextOfferIds.length === 0 && nextGroups.length === 0) continue;
+        proposals.push({ ...proposal, offerIds: nextOfferIds, groups: nextGroups });
       }
 
       if (records.length === 0 && proposals.length === 0) return [];
@@ -782,7 +854,8 @@ export function createKernelSession(options: KernelSessionOptions) {
       const next = applyRejectOffersInState(store.state, offerIds);
       commitNextState(next);
       const uniqueIds = Array.from(new Set(offerIds));
-      const trigger = emitTrigger("heavy_recompute", boundingOfferRange(next, uniqueIds), "reject_offers");
+      const lane: SignalLane = uniqueIds.length > 0 && uniqueIds.every((id) => next.offers.get(id)?.lane === "micro_assist") ? "micro_assist" : "heavy_recompute";
+      const trigger = emitTrigger(lane, boundingOfferRange(next, uniqueIds), "reject_offers");
       return { rejectedOfferIds: uniqueIds as readonly OfferId[], trigger };
     },
     rejectOffer(offerId: OfferId) {

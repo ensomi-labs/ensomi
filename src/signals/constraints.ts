@@ -1,6 +1,6 @@
 import { computed } from "alien-signals";
 import {
-  type Beat, type Boundary, type ConstraintIR, type KeptRegion, type RangeUs,
+  type Beat, type Boundary, type ConstraintIR, type KeptRegion, type KernelState, type RangeUs,
   type Segment, type Sound, type SoundFacet, type SoundId, type Span, type Unbeat, us,
 } from "../types/index.ts";
 import type { ReactiveKernelStore, TrackedReader } from "./store.ts";
@@ -13,10 +13,14 @@ export function isBindingStale(beat: Beat, getSound: (id: SoundId) => Sound | un
   return anchorAt !== beat.boundTo.anchorAtUs || beat.atUs !== anchorAt;
 }
 
-export function collectKeptRegions(reader: TrackedReader): readonly KeptRegion[] {
+export function collectKeptRegions(reader: TrackedReader, state?: KernelState): readonly KeptRegion[] {
   const fullRange: RangeUs = { startUs: us(0), endUs: reader.audio().durationUs };
-  const segments = reader.segmentsInRange(fullRange);
-  const spans = reader.spansInRange(fullRange);
+  const segments = state !== undefined
+    ? state.segments.filter((g) => g.approval !== undefined).map((g) => reader.segment(g.id) ?? g)
+    : reader.segmentsInRange(fullRange);
+  const spans = state !== undefined
+    ? Array.from(state.spans.values()).filter((p) => p.policy === "keep" && p.approval !== undefined).map((p) => reader.span(p.id) ?? p)
+    : reader.spansInRange(fullRange);
   const out: KeptRegion[] = [];
   for (const seg of segments) {
     if (seg.approval === undefined) continue;

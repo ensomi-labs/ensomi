@@ -79,7 +79,19 @@ interface SharedInFlightTask<N extends DagNodeId = DagNodeId> {
   readonly subscribers: Set<number>;
   readonly stamp: ReadStamp;
   readonly rejectionsCount: number;
+  readonly keptKey: string | null;
   readonly promise: Promise<SpecialistNodeOutputs[N]>;
+}
+
+function computeKeptSetKey(state: KernelState): string {
+  const segKeys = state.segments
+    .filter((g) => g.approval !== undefined)
+    .map((g) => `g:${g.id}:${g.approval!.id}:${g.startUs}-${g.endUs}:${g.regime}`);
+  const spanKeys = Array.from(state.spans.values())
+    .filter((p) => p.policy === "keep" && p.approval !== undefined)
+    .map((p) => `p:${p.id}:${p.approval!.id}:${p.startUs}-${p.endUs}`)
+    .sort();
+  return [...segKeys, ...spanKeys].join(",");
 }
 
 const NODE_DEPS: Record<DagNodeId, readonly DagNodeId[]> = {
@@ -130,7 +142,7 @@ export class DagScheduler {
   private readonly laneGeneration = new Map<string, number>();
   private readonly activeRuns = new Map<string, ActiveLaneRun>();
   private readonly inFlightTasks = new Map<string, SharedInFlightTask>();
-  private readonly cache = new Map<string, { value: unknown; stamp: ReadStamp; rejectionsCount: number }>();
+  private readonly cache = new Map<string, { value: unknown; stamp: ReadStamp; rejectionsCount: number; keptKey: string | null }>();
   private readonly handlers: SpecialistRegistry;
   private readonly getCurrentState?: () => KernelState;
   private readonly getRecentEdits?: () => readonly RecentEdit[];
@@ -159,17 +171,18 @@ export class DagScheduler {
   getGeneration(lane: SignalLane, scopeKey = "global"): number { return this.laneGeneration.get(`${lane}:${scopeKey}`) ?? 0; }
   private makeCacheKey(nodeId: DagNodeId, scopeKey: string): string { return nodeId === "evidence" ? "evidence" : `${nodeId}:${scopeKey}`; }
 
-  private isEntryFresh(nodeId: DagNodeId, stamp: ReadStamp, rejectionsCount: number): boolean {
+  private isEntryFresh(nodeId: DagNodeId, stamp: ReadStamp, rejectionsCount: number, keptKey: string | null): boolean {
     if (nodeId === "evidence" || this.getCurrentState === undefined) return true;
     const state = this.getCurrentState();
     if (PROPOSAL_NODES.has(nodeId) && state.suppressedRejections.length !== rejectionsCount) return false;
+    if (keptKey !== null && computeKeptSetKey(state) !== keptKey) return false;
     return !isStampStale(stamp, state);
   }
 
   hasCachedNode(nodeId: DagNodeId, scopeKey = "default"): boolean {
     if (this.disposed) return false;
     const cached = this.cache.get(this.makeCacheKey(nodeId, scopeKey));
-    return cached !== undefined && this.isEntryFresh(nodeId, cached.stamp, cached.rejectionsCount);
+    return cached !== undefined && this.isEntryFresh(nodeId, cached.stamp, cached.rejectionsCount, cached.keptKey);
   }
 
   dispose(): void {
@@ -274,7 +287,7 @@ export class DagScheduler {
     const cacheKey = this.makeCacheKey(nodeId, scopeKey);
     const cached = this.cache.get(cacheKey);
     if (cached !== undefined) {
-      if (this.isEntryFresh(nodeId, cached.stamp, cached.rejectionsCount)) {
+      if (this.isEntryFresh(nodeId, cached.stamp, cached.rejectionsCount, cached.keptKey)) {
         mergeReadStamp(mergedLayers, mergedEntities, mergedRanges, seenRanges, cached.stamp);
         return cached.value as SpecialistNodeOutputs[N];
       }
@@ -282,11 +295,14 @@ export class DagScheduler {
     }
 
     let shared = this.inFlightTasks.get(cacheKey) as SharedInFlightTask<N> | undefined;
-    if (shared !== undefined && !this.isEntryFresh(nodeId, shared.stamp, shared.rejectionsCount)) shared = undefined;
+    if (shared !== undefined && !this.isEntryFresh(nodeId, shared.stamp, shared.rejectionsCount, shared.keptKey)) shared = undefined;
     if (shared === undefined) {
       const taskController = new AbortController();
       const subscribers = new Set<number>([run.id]);
-      const rejectionsCount = this.getCurrentState !== undefined ? this.getCurrentState().suppressedRejections.length : 0;
+      const currentState = this.getCurrentState?.();
+      const rejectionsCount = currentState !== undefined ? currentState.suppressedRejections.length : 0;
+      const initialKeptKey = currentState !== undefined ? computeKeptSetKey(currentState) : "";
+      let readKept = false;
       const tracked = withReadTracking((reader) => {
         const handler = this.handlers[nodeId] as SpecialistHandler<N> | undefined;
         if (nodeId === "sounds") reader.soundsInRange(scope);
@@ -298,7 +314,10 @@ export class DagScheduler {
           nodeId, lane: run.lane, scope, audioHash: this.audioHash, signal: taskController.signal, reader,
           ...(run.reason !== undefined ? { reason: run.reason } : {}),
           get constraints(): readonly ConstraintIR[] { return (compiled ??= compileConstraintsInRange(reader, scope)); },
-          get kept(): readonly KeptRegion[] { return (keptCache ??= collectKeptRegions(reader)); },
+          get kept(): readonly KeptRegion[] {
+            readKept = true;
+            return (keptCache ??= collectKeptRegions(reader, currentState));
+          },
           get recentEdits(): readonly RecentEdit[] { return (editsCache ??= readEdits()); },
           upstream,
         };
@@ -309,14 +328,14 @@ export class DagScheduler {
         try {
           const resolved = await tracked.result;
           if (this.disposed || taskController.signal.aborted) throw abortError();
-          this.cache.set(cacheKey, { value: resolved, stamp: tracked.stamp, rejectionsCount });
+          this.cache.set(cacheKey, { value: resolved, stamp: tracked.stamp, rejectionsCount, keptKey: readKept ? initialKeptKey : null });
           return resolved;
         } finally {
           if (this.inFlightTasks.get(cacheKey) === taskRef) this.inFlightTasks.delete(cacheKey);
         }
       })();
       void promise.catch(() => {});
-      taskRef = { nodeId, cacheKey, controller: taskController, subscribers, stamp: tracked.stamp, rejectionsCount, promise };
+      taskRef = { nodeId, cacheKey, controller: taskController, subscribers, stamp: tracked.stamp, rejectionsCount, keptKey: readKept ? initialKeptKey : null, promise };
       shared = taskRef;
       this.inFlightTasks.set(cacheKey, shared);
     } else shared.subscribers.add(run.id);
