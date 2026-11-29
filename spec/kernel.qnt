@@ -21,6 +21,9 @@ module kernel {
     | LiveInvalid
     | LiveResolved
   type TargetKind = TBeat | TUnbeat | TBoundary | TSound
+  type QSnapRole = RAttack | RPCenter | RHarmonic | RRelease
+  type QBarKind = BarBeat | BarBoundary | BarSoundStart | BarSoundEnd
+  type QSnapCand = { role: QSnapRole, atUs: int, soundId: int }
 
   type QProv = {
     kind: ProvKind,
@@ -235,6 +238,62 @@ module kernel {
 
   pure def clampInt(v: int, lo: int, hi: int): int = {
     if (v < lo) lo else if (v > hi) hi else v
+  }
+
+  pure def absInt(x: int): int = {
+    if (x < 0) -x else x
+  }
+
+  pure def barAllowedRoles(k: QBarKind): Set[QSnapRole] = {
+    match k {
+      | BarSoundStart => Set(RAttack, RPCenter, RHarmonic)
+      | BarSoundEnd => Set(RRelease, RHarmonic, RAttack)
+      | BarBeat => Set(RAttack, RPCenter, RHarmonic)
+      | BarBoundary => Set(RHarmonic, RAttack, RRelease, RPCenter)
+    }
+  }
+
+  pure def pickSpacedSnaps(cands: List[QSnapCand], minSep: int, maxCount: int): List[QSnapCand] = {
+    cands.foldl(List(), (acc, c) =>
+      if (acc.length() >= maxCount) acc
+      else if (acc.foldl(false, (hit, x) => hit or absInt(x.atUs - c.atUs) < minSep)) acc
+      else acc.append(c)
+    )
+  }
+
+  pure def resolveSemanticSnapsModel(
+    barKind: QBarKind,
+    originUs: int,
+    minUs: int,
+    maxUs: int,
+    excludeSoundId: int,
+    maxDist: int,
+    minSep: int,
+    maxBefore: int,
+    maxAfter: int,
+    pool: List[QSnapCand]
+  ): { before: List[QSnapCand], after: List[QSnapCand] } = {
+    val roles = barAllowedRoles(barKind)
+    val beforeFiltered = pool.foldl(List(), (acc, c) =>
+      if (
+        (excludeSoundId == 0 or c.soundId != excludeSoundId)
+        and roles.contains(c.role)
+        and minUs <= c.atUs and c.atUs <= maxUs
+        and c.atUs < originUs and originUs - c.atUs <= maxDist
+      ) acc.append(c) else acc
+    )
+    val afterFiltered = pool.foldl(List(), (acc, c) =>
+      if (
+        (excludeSoundId == 0 or c.soundId != excludeSoundId)
+        and roles.contains(c.role)
+        and minUs <= c.atUs and c.atUs <= maxUs
+        and c.atUs > originUs and c.atUs - originUs <= maxDist
+      ) acc.append(c) else acc
+    )
+    {
+      before: pickSpacedSnaps(beforeFiltered, minSep, maxBefore),
+      after: pickSpacedSnaps(afterFiltered, minSep, maxAfter),
+    }
   }
 
   pure def intentRank(i: IntentState): int = {
@@ -3005,4 +3064,38 @@ module kernel {
         and not(doc.sounds.get(2).endEstimated)
         and doc.sounds.get(2).clampedFacets.contains(SpanFacet)
       )
+
+  run semanticBarSnapsAndAnchorHygieneTest =
+    init
+      .then(stepPlaceSound(200, 600, true))
+      .then(stepMoveSoundStartBar(2, 350))
+      .then(all {
+        assert(allInvariants),
+        val pool = List(
+          { role: RAttack, atUs: 350, soundId: 2 },
+          { role: RRelease, atUs: 310, soundId: 9 },
+          { role: RAttack, atUs: 320, soundId: 9 },
+          { role: RPCenter, atUs: 312, soundId: 9 },
+          { role: RHarmonic, atUs: 260, soundId: 9 },
+          { role: RAttack, atUs: 210, soundId: 9 },
+          { role: RAttack, atUs: 410, soundId: 9 },
+          { role: RAttack, atUs: 418, soundId: 9 },
+          { role: RHarmonic, atUs: 480, soundId: 9 },
+          { role: RAttack, atUs: 650, soundId: 9 }
+        )
+        val resStart = resolveSemanticSnapsModel(BarSoundStart, 350, 0, 599, 2, 300, 15, 2, 2, pool)
+        val resEnd = resolveSemanticSnapsModel(BarSoundEnd, 600, 351, 1000, 2, 300, 15, 2, 2, pool)
+        all {
+          // Self-sound (2), release role (310), <15us duplicate (312 vs 320, 418 vs 410), and >maxUs (650) are excluded; capped at <=2 per side!
+          assert(resStart.before.length() == 2),
+          assert(resStart.before[0].atUs == 320 and resStart.before[1].atUs == 260),
+          assert(resStart.after.length() == 2),
+          assert(resStart.after[0].atUs == 410 and resStart.after[1].atUs == 480),
+          // sound_end excludes p_center and < minUs (351), keeps >=15us separated valid landmarks
+          assert(resEnd.before.length() == 2),
+          assert(resEnd.after.length() == 1 and resEnd.after[0].atUs == 650),
+          stepMoveSoundEndBar(2, 500)
+        }
+      })
+      .expect(allInvariants and doc.sounds.get(2).anchors.size() >= 1)
 }

@@ -38,7 +38,7 @@
     "typecheck": "tsc --noEmit",
     "build": "tsdown",
     "test": "node --test test/*.test.ts",
-    "test:dist": "node --input-type=module -e \"import * as pkg from './dist/index.js'; for (const fn of ['createKernelSession', 'DagScheduler', 'foldKernelJournal', 'resolveBarSnap', 'buildRangeReadStamp', 'collectKeptRegions', 'evaluateProposalInState', 'extractRecentEdits', 'resolveOfferBatch']) if (typeof pkg[fn] !== 'function') throw new Error('Missing dist export: ' + fn);\"",
+    "test:dist": "node --input-type=module -e \"import * as pkg from './dist/index.js'; for (const fn of ['createKernelSession', 'DagScheduler', 'foldKernelJournal', 'resolveBarSnap', 'resolveSemanticBarSnaps', 'buildRangeReadStamp', 'collectKeptRegions', 'evaluateProposalInState', 'extractRecentEdits', 'resolveOfferBatch']) if (typeof pkg[fn] !== 'function') throw new Error('Missing dist export: ' + fn);\"",
     "check": "npm run quint:typecheck && npm run quint:test && npm run quint:verify && npm run typecheck && npm run build && npm run test && npm run test:dist"
   },
   "dependencies": {

@@ -15,6 +15,7 @@ import {
   isStampStale,
   rangeUs,
   resolveBarSnap,
+  resolveSemanticBarSnaps,
   sampleIndex,
   sampleToUs,
   us,
@@ -1017,5 +1018,123 @@ describe("Ensomi v2 4-Pillar Calculation Kernel (Stage 1)", () => {
     const medianMs = samples[Math.floor(samples.length / 2)]!;
     assert.ok(medianMs < 5, `Expected < 5ms, got median ${medianMs.toFixed(3)}ms (samples: ${samples.map((x) => x.toFixed(3)).join(", ")})`);
     console.log(`  [perf] 10-min track (1,500 beats, 3,000 sounds, 5 proposals / 20 offers) move + offerStates + proposalStates + compileConstraints: ${medianMs.toFixed(3)} ms`);
+  });
+
+  it("provides role-filtered resolveSemanticBarSnaps / session.suggestBarSnaps (<=2 before/after, >=15ms separation) and enforces Sound.anchors hygiene", () => {
+    const dur = 3_000_000;
+    const s = createKernelSession({ audio: makeAudio("semantic_snaps", dur) });
+
+    // 1. Anchor hygiene in placeSound, applyDraft, move (buildSoundBarEditOp), and commitCustomUserDelta
+    s.applyDraft({
+      sounds: [
+        {
+          id: entityId("sound", "s_draft"),
+          startUs: us(200_000),
+          endUs: us(800_000),
+          anchors: [
+            { role: "transient_attack", atUs: us(200_000), confidence: 0.6 },
+            { role: "transient_attack", atUs: us(200_000), confidence: 0.95 },
+            { role: "release", atUs: us(800_000), confidence: 0.8 },
+            { role: "release", atUs: us(800_000), confidence: 0.5 },
+          ],
+        },
+      ],
+    });
+    const draftSnd = s.getState().sounds.get(entityId("sound", "s_draft"))!;
+    assert.equal(draftSnd.anchors.length, 2, "applyDraft must deduplicate identical-role anchors at the same timestamp");
+    assert.equal(draftSnd.anchors[0]?.confidence, 0.95);
+    assert.equal(draftSnd.anchors[1]?.confidence, 0.8);
+
+    const targetSnd = s.placeSound({
+      startUs: us(900_000),
+      endUs: us(1_500_000),
+      anchors: [
+        { role: "transient_attack", atUs: us(900_000), confidence: 0.7 },
+        { role: "transient_attack", atUs: us(900_000), confidence: 0.92 },
+        { role: "transient_attack", atUs: us(1_050_000), confidence: 0.85 },
+        { role: "p_center", atUs: us(1_050_000), confidence: 0.88 },
+        { role: "release", atUs: us(1_400_000), confidence: 0.65 },
+        { role: "release", atUs: us(1_500_000), confidence: 0.9 },
+      ],
+    });
+    assert.equal(
+      s.getState().sounds.get(targetSnd.id)!.anchors.filter((a) => a.role === "transient_attack" && a.atUs === 900_000).length,
+      1,
+      "placeSound must deduplicate identical-role anchors at 900_000",
+    );
+
+    // Move startUs forward past 1_050_000 -> both transient_attack anchors collapse to 1_100_000 and must deduplicate into 1 transient_attack (while keeping distinct p_center at 1_100_000!)
+    s.move({ kind: "sound", id: targetSnd.id, startUs: us(1_100_000) });
+    // Move endUs backward before 1_400_000 -> both release anchors collapse to 1_350_000 and must deduplicate into 1 release!
+    s.move({ kind: "sound", id: targetSnd.id, endUs: us(1_350_000) });
+    const movedAnchors = s.getState().sounds.get(targetSnd.id)!.anchors;
+    assert.deepEqual(
+      movedAnchors.map((a) => `${a.role}@${a.atUs}`),
+      ["transient_attack@1100000", "p_center@1100000", "release@1350000"],
+    );
+
+    // 2. Semantic bar snaps across sound_start, sound_end, beat, and boundary
+    const bndLeft = s.placeBoundary({ atUs: us(700_000) });
+    const bndMid = s.placeBoundary({ atUs: us(1_200_000) });
+    const bndRight = s.placeBoundary({ atUs: us(1_800_000) });
+    assert.ok(bndLeft.id && bndRight.id);
+    const beat = s.placeBeat({ atUs: us(1_100_000) });
+
+    const candidatePool = [
+      // Self-sound candidate (must be excluded for targetSnd bars)
+      { role: "transient_attack" as const, atUs: us(1_090_000), confidence: 0.99, soundId: targetSnd.id },
+      // Before 1_100_000:
+      { role: "release" as const, atUs: us(1_080_000), confidence: 0.98 }, // excluded for sound_start & beat!
+      { role: "transient_attack" as const, atUs: us(1_060_000), confidence: 0.94 },
+      { role: "p_center" as const, atUs: us(1_052_000), confidence: 0.85 }, // < 15ms from 1_060_000 -> suppressed!
+      { role: "harmonic_change" as const, atUs: us(990_000), confidence: 0.89 },
+      { role: "transient_attack" as const, atUs: us(920_000), confidence: 0.80 }, // 3rd valid before -> capped at maxBefore=2!
+      // After 1_100_000:
+      { role: "transient_attack" as const, atUs: us(1_130_000), confidence: 0.91 },
+      { role: "transient_attack" as const, atUs: us(1_138_000), confidence: 0.70 }, // < 15ms from 1_130_000 -> suppressed!
+      { role: "p_center" as const, atUs: us(1_210_000), confidence: 0.87 },
+      { role: "harmonic_change" as const, atUs: us(1_280_000), confidence: 0.82 },
+      // >= targetSnd.endUs (1_350_000): illegal for sound_start, valid for sound_end!
+      { role: "release" as const, atUs: us(1_390_000), confidence: 0.95 },
+      { role: "transient_attack" as const, atUs: us(1_440_000), confidence: 0.88 },
+    ];
+
+    const startSnaps = s.suggestBarSnaps({ kind: "sound_start", id: targetSnd.id }, { candidates: candidatePool });
+    assert.equal(startSnaps.before.length, 2);
+    assert.deepEqual(startSnaps.before.map((x) => x.atUs), [1_060_000, 990_000]);
+    assert.equal(startSnaps.after.length, 2);
+    assert.deepEqual(startSnaps.after.map((x) => x.atUs), [1_130_000, 1_210_000]);
+    assert.ok(startSnaps.before.every((x) => x.candidate.role !== "release" && x.candidate.soundId !== targetSnd.id));
+    assert.ok(startSnaps.after.every((x) => x.atUs < 1_350_000));
+
+    // sound_end at 1_350_000: excludes p_center (1_210_000) and <= startUs (1_100_000), surfaces harmonic_change/transient_attack before and release/transient_attack after!
+    const endSnaps = resolveSemanticBarSnaps(
+      s.getState(),
+      { kind: "sound_end", id: targetSnd.id },
+      { candidates: candidatePool },
+    );
+    assert.deepEqual(endSnaps.before.map((x) => x.atUs), [1_280_000, 1_130_000]);
+    assert.deepEqual(endSnaps.after.map((x) => x.atUs), [1_390_000, 1_440_000]);
+
+    // beat at 1_100_000: excludes release at 1_080_000, includes self-unrelated sound candidate at 1_090_000!
+    const beatSnaps = s.suggestBarSnaps({ kind: "beat", id: beat.id }, { candidates: candidatePool });
+    assert.deepEqual(beatSnaps.before.map((x) => x.atUs), [1_090_000, 1_060_000]);
+    assert.deepEqual(beatSnaps.after.map((x) => x.atUs), [1_130_000, 1_210_000]);
+
+    // boundary at 1_200_000 (between 700_000 and 1_800_000): excludes out-of-segment candidates (e.g. <= 700_000 or >= 1_800_000)
+    const bndSnaps = s.suggestBarSnaps(
+      { kind: "boundary", id: bndMid.id },
+      {
+        candidates: [
+          { role: "transient_attack", atUs: us(680_000), confidence: 0.99 },
+          { role: "harmonic_change", atUs: us(1_150_000), confidence: 0.90 },
+          { role: "release", atUs: us(1_260_000), confidence: 0.88 },
+          { role: "transient_attack", atUs: us(1_850_000), confidence: 0.99 },
+        ],
+        maxDistanceUs: 600_000,
+      },
+    );
+    assert.deepEqual(bndSnaps.before.map((x) => x.atUs), [1_150_000]);
+    assert.deepEqual(bndSnaps.after.map((x) => x.atUs), [1_260_000]);
   });
 });

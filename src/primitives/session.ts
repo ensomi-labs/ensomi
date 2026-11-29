@@ -1,6 +1,6 @@
 import {
   applyAcceptOffersInState, applyPublishOffersRecords, applyRejectOffersInState, bumpCounterForOps, bumpEntityCounter,
-  commitTransaction, createInitialKernelState, extractRecentEdits, foldKernelJournal, normalizeOfferScope,
+  commitTransaction, createInitialKernelState, dedupSoundAnchors, extractRecentEdits, foldKernelJournal, normalizeOfferScope,
   previewOffersInState, retractTransactionInState, unretractTransactionInState, validateOffersInState,
 } from "../kernel/engine.ts";
 import { DagScheduler, type SnapCandidate, type SpecialistRegistry } from "../kernel/scheduler.ts";
@@ -49,6 +49,21 @@ export interface BarSnapResolution {
   readonly atUs: Us;
   readonly candidate: SnapCandidate;
   readonly distanceUs: Us;
+}
+
+export interface ResolveSemanticBarSnapsOptions {
+  readonly atUs?: Us;
+  readonly candidates?: readonly SnapCandidate[];
+  readonly maxDistanceUs?: Us | number;
+  readonly minSeparationUs?: Us | number;
+  readonly maxBefore?: number;
+  readonly maxAfter?: number;
+  readonly roles?: readonly SnapRole[];
+}
+
+export interface SemanticBarSnapsResult {
+  readonly before: readonly BarSnapResolution[];
+  readonly after: readonly BarSnapResolution[];
 }
 
 export type SnapBarInput =
@@ -125,6 +140,25 @@ function getBarGeometry(state: KernelState, bar: SnapBarTarget): { currentAtUs: 
     : { currentAtUs: s.endUs, minUs: us(s.startUs + 1), maxUs: dur, excludeSoundId: s.id };
 }
 
+export function sanitizeSoundAnchors(anchors: readonly SoundAnchor[], fallbackAtUs: Us): readonly SoundAnchor[] {
+  if (anchors.length === 0) return [{ role: "transient_attack", atUs: fallbackAtUs }];
+  return dedupSoundAnchors(anchors);
+}
+
+const DEFAULT_SEMANTIC_BAR_ROLES: Readonly<Record<SnapBarTarget["kind"], readonly SnapRole[]>> = {
+  sound_start: ["transient_attack", "p_center", "harmonic_change"],
+  sound_end: ["release", "harmonic_change", "transient_attack"],
+  beat: ["transient_attack", "p_center", "harmonic_change"],
+  boundary: ["harmonic_change", "transient_attack", "release", "p_center"],
+};
+
+const SEMANTIC_ROLE_WEIGHTS: Readonly<Record<SnapBarTarget["kind"], Readonly<Record<SnapRole, number>>>> = {
+  sound_start: { transient_attack: 1.0, p_center: 0.92, harmonic_change: 0.85, release: 0.3 },
+  sound_end: { release: 1.0, harmonic_change: 0.9, transient_attack: 0.82, p_center: 0.3 },
+  beat: { transient_attack: 1.0, p_center: 0.95, harmonic_change: 0.8, release: 0.25 },
+  boundary: { harmonic_change: 1.0, transient_attack: 0.95, release: 0.88, p_center: 0.8 },
+};
+
 export function resolveBarSnap(state: KernelState, bar: SnapBarTarget, options: ResolveBarSnapOptions): BarSnapResolution | null {
   const geom = getBarGeometry(state, bar);
   const originUs = options.atUs ?? geom.currentAtUs;
@@ -148,6 +182,63 @@ export function resolveBarSnap(state: KernelState, bar: SnapBarTarget, options: 
   return { bar, atUs: best.atUs, candidate: best, distanceUs: us(Math.abs(best.atUs - originUs)) };
 }
 
+export function resolveSemanticBarSnaps(
+  state: KernelState,
+  bar: SnapBarTarget,
+  options: ResolveSemanticBarSnapsOptions = {},
+): SemanticBarSnapsResult {
+  const geom = getBarGeometry(state, bar);
+  const originUs = options.atUs !== undefined ? us(Math.min(geom.maxUs, Math.max(geom.minUs, options.atUs))) : geom.currentAtUs;
+  const maxDist = us(options.maxDistanceUs ?? 300_000);
+  const minSep = us(options.minSeparationUs ?? 15_000);
+  const maxBefore = Math.max(0, Math.floor(options.maxBefore ?? 2));
+  const maxAfter = Math.max(0, Math.floor(options.maxAfter ?? 2));
+  const roleSet = new Set<SnapRole>(options.roles ?? DEFAULT_SEMANTIC_BAR_ROLES[bar.kind]);
+  const weights = SEMANTIC_ROLE_WEIGHTS[bar.kind];
+
+  const pool: SnapCandidate[] = options.candidates !== undefined
+    ? [...options.candidates]
+    : Array.from(state.sounds.values())
+        .filter((s) => s.id !== geom.excludeSoundId)
+        .flatMap((s) => s.anchors.map((a) => ({ role: a.role, atUs: a.atUs, confidence: a.confidence ?? 1, soundId: s.id, spanEndUs: s.endUs })));
+
+  const beforePool: SnapCandidate[] = [];
+  const afterPool: SnapCandidate[] = [];
+  for (const c of pool) {
+    if (geom.excludeSoundId !== undefined && c.soundId === geom.excludeSoundId) continue;
+    if (!roleSet.has(c.role)) continue;
+    if (c.atUs < geom.minUs || c.atUs > geom.maxUs) continue;
+    if (c.atUs < originUs && originUs - c.atUs <= maxDist) beforePool.push(c);
+    else if (c.atUs > originUs && c.atUs - originUs <= maxDist) afterPool.push(c);
+  }
+
+  const denom = Math.max(1, maxDist);
+  const pickDirection = (items: readonly SnapCandidate[], limit: number): readonly BarSnapResolution[] => {
+    if (limit <= 0 || items.length === 0) return [];
+    const ranked = [...items].sort((a, b) => {
+      const distA = Math.abs(a.atUs - originUs);
+      const distB = Math.abs(b.atUs - originUs);
+      const scoreA = 0.65 * a.confidence * weights[a.role] + 0.35 * (1 - distA / denom);
+      const scoreB = 0.65 * b.confidence * weights[b.role] + 0.35 * (1 - distB / denom);
+      return scoreB - scoreA || distA - distB || a.atUs - b.atUs;
+    });
+    const chosen: BarSnapResolution[] = [];
+    for (const cand of ranked) {
+      if (chosen.some((x) => Math.abs(x.atUs - cand.atUs) < minSep)) continue;
+      const clampedAtUs = us(Math.min(geom.maxUs, Math.max(geom.minUs, cand.atUs)));
+      chosen.push({ bar, atUs: clampedAtUs, candidate: cand, distanceUs: us(Math.abs(clampedAtUs - originUs)) });
+      if (chosen.length >= limit) break;
+    }
+    chosen.sort((a, b) => a.distanceUs - b.distanceUs || b.candidate.confidence - a.candidate.confidence || a.atUs - b.atUs);
+    return chosen;
+  };
+
+  return {
+    before: pickDirection(beforePool, maxBefore),
+    after: pickDirection(afterPool, maxAfter),
+  };
+}
+
 function buildSoundBarEditOp(
   s: Sound,
   sc: Us,
@@ -160,16 +251,16 @@ function buildSoundBarEditOp(
   const deltaStart = sc - s.startUs;
   const deltaEnd = ec - s.endUs;
   const uniformShift = deltaStart === deltaEnd && deltaStart !== 0;
-  let anchors: SoundAnchor[];
+  let rawAnchors: SoundAnchor[];
   let endKind: SoundEndKind;
   const facetIntents: Partial<Record<SoundFacet, ConstraintIntent | null>> = {};
 
   if (uniformShift) {
-    anchors = s.anchors.map((a) => ({ ...a, atUs: us(Math.min(ec, Math.max(sc, a.atUs + deltaStart))) }));
+    rawAnchors = s.anchors.map((a) => ({ ...a, atUs: us(Math.min(ec, Math.max(sc, a.atUs + deltaStart))) }));
     endKind = explicitEndKind ?? s.endKind;
     facetIntents.anchor = intent;
   } else {
-    anchors = s.anchors.map((a) => {
+    rawAnchors = s.anchors.map((a) => {
       if (editedStart && sc !== s.startUs && a.atUs === s.startUs) return { ...a, atUs: sc };
       if (editedEnd && ec !== s.endUs && a.role === "release" && a.atUs === s.endUs) return { ...a, atUs: ec };
       return { ...a, atUs: us(Math.min(ec, Math.max(sc, a.atUs))) };
@@ -186,7 +277,7 @@ function buildSoundBarEditOp(
     endUs: ec,
     endKind,
     provenanceKind: "user",
-    anchors,
+    anchors: sanitizeSoundAnchors(rawAnchors, sc),
     facetIntents,
   };
 }
@@ -279,7 +370,7 @@ export function createKernelSession(options: KernelSessionOptions) {
       const created: string[] = [rootId];
       for (const s of draft.sounds ?? []) {
         const sid = take("sound", s.id); created.push(sid);
-        ops.push({ kind: "upsert_sound", id: sid, startUs: s.startUs, endUs: s.endUs, endKind: s.endKind ?? "estimated", provenanceKind: "import", anchors: s.anchors ?? [{ role: "transient_attack", atUs: s.startUs }] });
+        ops.push({ kind: "upsert_sound", id: sid, startUs: s.startUs, endUs: s.endUs, endKind: s.endKind ?? "estimated", provenanceKind: "import", anchors: sanitizeSoundAnchors(s.anchors ?? [{ role: "transient_attack", atUs: s.startUs }], s.startUs) });
       }
       for (const bnd of [...(draft.boundaries ?? [])].sort((a, b) => a.atUs - b.atUs)) {
         const [bid, lId, rId] = [take("boundary", bnd.id), take("segment"), take("segment")]; created.push(bid, lId, rId);
@@ -323,7 +414,7 @@ export function createKernelSession(options: KernelSessionOptions) {
       const facetIntents: Partial<Record<SoundFacet, ConstraintIntent | null>> = { ...(defaultAnchor !== null ? { anchor: defaultAnchor } : {}), ...(params.facetIntents ?? {}) };
       const tid = commitUser("placeSound", [{
         kind: "upsert_sound", id, startUs: params.startUs, endUs: params.endUs, endKind: params.endKind ?? "estimated", provenanceKind: "user",
-        anchors: params.anchors ?? [{ role: "transient_attack", atUs: params.startUs }],
+        anchors: sanitizeSoundAnchors(params.anchors ?? [{ role: "transient_attack", atUs: params.startUs }], params.startUs),
         ...(params.characteristics !== undefined ? { characteristics: params.characteristics } : {}),
         ...(params.voiceGroupId !== undefined ? { voiceGroupId: params.voiceGroupId } : {}),
         ...(Object.keys(facetIntents).length > 0 ? { facetIntents } : {}),
@@ -388,6 +479,10 @@ export function createKernelSession(options: KernelSessionOptions) {
         changed: true,
         trigger: emitTrigger("micro_assist", rangeUs(Math.min(s.startUs, sc), Math.max(s.endUs, ec)), "move_sound"),
       };
+    },
+
+    suggestBarSnaps(bar: SnapBarTarget, snapOptions?: ResolveSemanticBarSnapsOptions): SemanticBarSnapsResult {
+      return resolveSemanticBarSnaps(store.state, bar, snapOptions);
     },
 
     snap(input: SnapBarInput): SnapBarResult {

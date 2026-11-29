@@ -16,6 +16,7 @@ export type ConstraintIntent = "observe" | "clamp";
 export type SoundFacet = "occurrence" | "anchor" | "voice" | "span";
 export type SnapRole = "transient_attack" | "p_center" | "harmonic_change" | "release";
 export type SoundEndKind = "observed" | "estimated" | "right_censored";
+export type SoundSourceRole = "percussive" | "bass" | "harmony" | "vocal_lead";
 export type SegmentRegime = "auto" | "free" | "break";
 export type SegmentKinematics = "steady" | "ramp" | "rubato" | "unknown";
 export type SpanPolicy = "keep" | "free";

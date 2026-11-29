@@ -9,7 +9,7 @@ export { hasChallengeAuth, hasHumanProtection, projectInterval, sameAnchors, ver
 export {
   activeEntityExists, applyAcceptOffersInState, applyDelta, applyJournalEntry, applyPublishOffersRecords,
   applyRejectOffersInState, bumpCounterForOps, bumpEntityCounter, cascadeInvalidations, commitTransaction,
-  createInitialKernelState, deltasConflict, extractRecentEdits, foldKernelJournal, normalizeOfferScope,
+  createInitialKernelState, dedupSoundAnchors, deltasConflict, extractRecentEdits, foldKernelJournal, normalizeOfferScope,
   previewOffersInState, resolveOfferBatch, retractTransactionInState, semanticEqual, unretractTransactionInState,
   validateOffersInState, verifyOfferDag,
 } from "./kernel/engine.ts";
@@ -18,7 +18,9 @@ export {
   type ScheduleRequest, type SnapCandidate, type SpecialistHandler, type SpecialistNodeOutputs, type SpecialistRegistry,
 } from "./kernel/scheduler.ts";
 export {
-  createKernelSession, resolveBarSnap, type BarSnapResolution, type DraftPayload, type IntentTarget,
-  type KernelSession, type KernelSessionOptions, type PublishOfferInput, type ResolveBarSnapOptions,
+  createKernelSession, resolveBarSnap, resolveSemanticBarSnaps, sanitizeSoundAnchors,
+  type BarSnapResolution, type DraftPayload, type IntentTarget, type KernelSession,
+  type KernelSessionOptions, type PublishOfferInput, type ResolveBarSnapOptions,
+  type ResolveSemanticBarSnapsOptions, type SemanticBarSnapsResult,
   type SnapBarInput, type SnapBarResult, type SnapBarTarget,
 } from "./primitives/session.ts";

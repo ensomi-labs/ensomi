@@ -6,7 +6,7 @@ import {
   type OfferProposal, type OfferProposalId, type OfferScope, type OfferValidationCode,
   type OfferValidationResult, type Provenance, type ProvenanceKind, type PublishedOfferRecord,
   type RangeUs, type RecentEdit, type RejectedSuppression, type Revision, type Segment, type SegmentId,
-  type Sound, type SoundFacet, type SoundId, type Span, type SpanId, type StateDelta,
+  type Sound, type SoundAnchor, type SoundFacet, type SoundId, type Span, type SpanId, type StateDelta,
   type TraceTransaction, type TransitionOriginContext, type TxId, type Unbeat, type UnbeatId, type Us,
   entityId, rangeUs, revision, txId, us,
 } from "../types/index.ts";
@@ -14,6 +14,28 @@ import { hasChallengeAuth, projectInterval, sameAnchors, verifyTransitionLaws } 
 
 const IGNORED_REV_KEYS = new Set(["revision", "txId", "intentTxId", "createdAtRev", "priorRevision"]);
 const ALL_FACETS: readonly SoundFacet[] = ["occurrence", "anchor", "voice", "span"];
+
+export function dedupSoundAnchors(anchors: readonly SoundAnchor[]): readonly SoundAnchor[] {
+  if (anchors.length <= 1) return anchors;
+  const out: SoundAnchor[] = [];
+  const idxByKey = new Map<string, number>();
+  for (const a of anchors) {
+    const k = `${a.role}@${a.atUs}`;
+    const prevIdx = idxByKey.get(k);
+    if (prevIdx === undefined) {
+      idxByKey.set(k, out.length);
+      out.push(a);
+    } else {
+      const prev = out[prevIdx]!;
+      if (prev.confidence !== undefined && a.confidence !== undefined) {
+        if (a.confidence > prev.confidence) out[prevIdx] = a;
+      } else if (prev.confidence !== undefined && a.confidence === undefined) {
+        out[prevIdx] = a;
+      }
+    }
+  }
+  return out.length === anchors.length ? anchors : out;
+}
 
 export const bumpEntityCounter = (counter: number, raw: string): number => {
   const m = /^e(\d+)$/.exec(raw);
@@ -132,9 +154,10 @@ function applySingleDelta(before: KernelState, delta: StateDelta, context: Trans
             if (v === null) delete nextIntents[f]; else if (v !== undefined) nextIntents[f] = v;
           }
         }
+        const cleanAnchors = dedupSoundAnchors(op.anchors);
         mutSounds().set(op.id, {
           id: op.id, startUs: op.startUs, endUs: op.endUs, endKind: nextIntents.span !== undefined && op.endKind === "estimated" ? "observed" : op.endKind,
-          provenance: makeProvenance(context, commitTxId, op.provenanceKind), anchors: op.anchors, revision: allocRev(),
+          provenance: makeProvenance(context, commitTxId, op.provenanceKind), anchors: cleanAnchors, revision: allocRev(),
           ...(chars !== undefined ? { characteristics: chars } : {}), ...(vg !== undefined ? { voiceGroupId: vg } : {}),
           ...(Object.keys(nextIntents).length > 0 ? { intents: nextIntents } : {}),
         });
