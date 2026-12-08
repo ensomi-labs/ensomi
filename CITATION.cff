@@ -1,0 +1,9 @@
+cff-version: 1.2.0
+title: "Ensomi"
+message: "If you use this software, please cite it as below."
+type: software
+authors:
+  - name: "Ensomi Labs"
+url: "https://github.com/ensomi-labs"
+repository-code: "https://github.com/ensomi-labs/ensomi"
+license: Apache-2.0
