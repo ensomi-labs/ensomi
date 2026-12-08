@@ -11,9 +11,11 @@
     "type": "git",
     "url": "git+https://github.com/ensomi-labs/ensomi.git"
   },
-  "license": "MIT",
+  "license": "Apache-2.0",
   "files": [
-    "dist"
+    "dist",
+    "LICENSE",
+    "NOTICE"
   ],
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

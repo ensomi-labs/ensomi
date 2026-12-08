@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Ensomi Labs
+
 import { findSegment } from "../signals/store.ts";
 import {
   type BeatId, type BoundaryId, type ChallengeAuthorization, type ChallengeKind, type ConstraintIntent,

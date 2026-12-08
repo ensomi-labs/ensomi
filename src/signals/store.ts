@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Ensomi Labs
+
 import { computed, effect, effectScope, endBatch, signal, startBatch } from "alien-signals";
 import {
   type AudioBinding, type Beat, type BeatId, type Boundary, type BoundaryId, type DeltaOp,

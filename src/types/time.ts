@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Ensomi Labs
+
 export type Brand<T, B extends string> = T & { readonly __brand: B };
 export type Us = Brand<number, "Us">;
 export type SampleIndex = Brand<number, "SampleIndex">;

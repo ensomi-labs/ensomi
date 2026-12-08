@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Ensomi Labs
+
 import { computed } from "alien-signals";
 import { resolveOfferBatch, validateOffersInState } from "../kernel/engine.ts";
 import type {

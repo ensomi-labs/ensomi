@@ -17,3 +17,7 @@ Formally verified v2 4-pillar strict-TypeScript calculation kernel and reactive 
 npm run check
 npm pack --dry-run
 ```
+
+## License
+
+Licensed under the Apache License, Version 2.0 ([`LICENSE`](LICENSE), [`NOTICE`](NOTICE)).
