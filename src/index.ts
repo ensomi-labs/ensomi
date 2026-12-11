@@ -10,9 +10,13 @@ export {
   type ScopeClipLeftReason, type ScopeClipRightReason,
 } from "./signals/constraints.ts";
 export {
-  computeBeatGridSignature, extractRejectedSignatures, isSignatureTabued,
-  type BeatGridSignature, type BeatGridSignatureOptions,
+  computeBeatGridSignature, computeGrammarSignature, computeSignatureFromBeatProjection,
+  extractRejectedGrammarSignatures, extractRejectedSignatures, isGrammarOfferTabued,
+  isGrammarSignatureTabued, isSignatureTabued, projectOfferDeltaCounterfactually,
+  type BeatGridSignature, type BeatGridSignatureOptions, type CounterfactualBeatProjection,
+  type ExtractRejectedGrammarSignaturesOptions,
 } from "./signals/tabu.ts";
+export * from "./grammar/index.ts";
 export { createOfferSignals, evaluateGroupInState, evaluateOfferInState, evaluateProposalInState } from "./signals/offers.ts";
 export { hasChallengeAuth, hasHumanProtection, projectInterval, sameAnchors, verifyTransitionLaws } from "./kernel/laws.ts";
 export {

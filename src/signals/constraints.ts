@@ -14,12 +14,13 @@ export interface CompletionStatus {
   readonly totalDurationUs: Us;
 }
 
-export type ScopeClipLeftReason = "song_start" | "segment" | "keep" | "radius";
-export type ScopeClipRightReason = "song_end" | "segment" | "keep" | "radius";
+export type ScopeClipLeftReason = "song_start" | "segment" | "clamped_boundary" | "keep" | "radius";
+export type ScopeClipRightReason = "song_end" | "segment" | "clamped_boundary" | "keep" | "radius";
 
 export interface ExpandBoundedScopeOptions {
   readonly radiusUs?: Us | number;
   readonly clipToSegment?: boolean;
+  readonly clipToClampedBoundary?: boolean;
 }
 
 export interface ExpandedBoundedScope {
@@ -126,6 +127,7 @@ export function expandBoundedScope(
 
   const radiusUs = options?.radiusUs !== undefined ? us(options.radiusUs) : us(DEFAULT_BOUNDED_SCOPE_RADIUS_US);
   const clipToSegment = options?.clipToSegment ?? true;
+  const clipToClampedBoundary = options?.clipToClampedBoundary ?? false;
 
   const trigStart = Math.max(0, Math.min(dur, triggerRange.startUs));
   const trigEnd = Math.max(trigStart, Math.min(dur, triggerRange.endUs));
@@ -155,6 +157,30 @@ export function expandBoundedScope(
     unkeptPieces.sort((a, b) => (b.end - b.start) - (a.end - a.start) || a.start - b.start);
     coreStart = unkeptPieces[0]!.start;
     coreEnd = unkeptPieces[0]!.end;
+  }
+
+  let clampedBoundaryTimes: number[] = [];
+  if (clipToClampedBoundary) {
+    clampedBoundaryTimes = Array.from(state.boundaries.values())
+      .filter((b) => b.intent === "clamp")
+      .map((b) => b.atUs as number)
+      .sort((a, b) => a - b);
+    if (coreStart < coreEnd && clampedBoundaryTimes.length > 0) {
+      const splitPieces: Array<{ start: number; end: number }> = [];
+      let segCur = coreStart;
+      for (const cb of clampedBoundaryTimes) {
+        if (cb <= segCur) continue;
+        if (cb >= coreEnd) break;
+        splitPieces.push({ start: segCur, end: cb });
+        segCur = cb;
+      }
+      if (segCur < coreEnd) splitPieces.push({ start: segCur, end: coreEnd });
+      if (splitPieces.length > 1) {
+        splitPieces.sort((a, b) => (b.end - b.start) - (a.end - a.start) || a.start - b.start);
+        coreStart = splitPieces[0]!.start;
+        coreEnd = splitPieces[0]!.end;
+      }
+    }
   }
 
   let left: number;
@@ -202,6 +228,28 @@ export function expandBoundedScope(
         right = enclosing.endUs;
         clippedRightBy = enclosing.endUs === dur ? "song_end" : "segment";
       }
+    }
+  }
+
+  if (clipToClampedBoundary && clampedBoundaryTimes.length > 0) {
+    let maxLeftClamped = -1;
+    let minRightClamped = Number.POSITIVE_INFINITY;
+    for (const cb of clampedBoundaryTimes) {
+      if (coreStart === coreEnd) {
+        if (cb < coreStart && cb > maxLeftClamped) maxLeftClamped = cb;
+        if (cb > coreEnd && cb < minRightClamped) minRightClamped = cb;
+      } else {
+        if (cb <= coreStart && cb > maxLeftClamped) maxLeftClamped = cb;
+        if (cb >= coreEnd && cb < minRightClamped) minRightClamped = cb;
+      }
+    }
+    if (maxLeftClamped > 0 && (maxLeftClamped > left || (maxLeftClamped === left && clippedLeftBy === "radius"))) {
+      left = maxLeftClamped;
+      clippedLeftBy = "clamped_boundary";
+    }
+    if (minRightClamped < dur && (minRightClamped < right || (minRightClamped === right && clippedRightBy === "radius"))) {
+      right = minRightClamped;
+      clippedRightBy = "clamped_boundary";
     }
   }
 

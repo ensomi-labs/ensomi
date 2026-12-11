@@ -362,7 +362,7 @@ module kernel {
   }
 
   pure def isOfferSuppressed(doc: DocSnapshot, rejections: Set[QRejection], ops: List[QOp]): bool = {
-    rejections.exists(r => r.ops == ops and readStampMatches(doc, r.readRevisions, r.readBeatRange))
+    ops.length() > 0 and rejections.exists(r => r.ops == ops and readStampMatches(doc, r.readRevisions, r.readBeatRange))
   }
 
   pure def hasChallengeMatch(

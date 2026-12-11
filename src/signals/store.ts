@@ -81,7 +81,7 @@ function deepEqual(a: unknown, b: unknown): boolean {
 
 export const sameDeltaOps = (a: readonly DeltaOp[], b: readonly DeltaOp[]): boolean => deepEqual(a, b);
 export const isOfferSuppressed = (offerOps: readonly DeltaOp[], state: KernelState): boolean =>
-  state.suppressedRejections.some((r) => !isStampStale(r.readStamp, state) && sameDeltaOps(offerOps, r.ops));
+  offerOps.length > 0 && state.suppressedRejections.some((r) => !isStampStale(r.readStamp, state) && sameDeltaOps(offerOps, r.ops));
 export const isOfferStale = (offer: Offer, state: KernelState): boolean => isStampStale(offer.readStamp, state);
 
 export interface TrackedReader {
