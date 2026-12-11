@@ -154,6 +154,7 @@ export type JournalEntry =
   | { readonly kind: "tx"; readonly tx: TraceTransaction }
   | { readonly kind: "publish_offers"; readonly offers: readonly PublishedOfferRecord[]; readonly proposals?: readonly OfferProposal[] }
   | { readonly kind: "reject_offers"; readonly offerIds: readonly OfferId[] }
+  | { readonly kind: "unreject_offers"; readonly offerIds: readonly OfferId[] }
   | { readonly kind: "retract"; readonly targetTxId: TxId; readonly viaUndo?: boolean }
   | { readonly kind: "unretract"; readonly targetTxId: TxId; readonly viaRedo?: boolean };
 

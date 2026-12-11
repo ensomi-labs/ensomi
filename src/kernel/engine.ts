@@ -811,12 +811,50 @@ export function applyRejectOffersInState(state: KernelState, offerIds: readonly 
   };
 }
 
+function computeCancelledRejections(entries: readonly JournalEntry[]): ReadonlyMap<number, ReadonlySet<OfferId>> {
+  const cancelled = new Map<number, Set<OfferId>>();
+  const unrejectedAhead = new Set<OfferId>();
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i]!;
+    if (entry.kind === "unreject_offers") {
+      for (const oid of entry.offerIds) unrejectedAhead.add(oid);
+    } else if (entry.kind === "reject_offers") {
+      const hit = new Set<OfferId>();
+      for (const oid of entry.offerIds) if (unrejectedAhead.has(oid)) hit.add(oid);
+      if (hit.size > 0) cancelled.set(i, hit);
+    }
+  }
+  return cancelled;
+}
+
+export function applyUnrejectOffersInState(seedState: KernelState, currentState: KernelState, offerIds: readonly OfferId[]): KernelState {
+  if (offerIds.length === 0) throw new KernelError("INVALID_OPERATION", "unrejectOffers requires at least one offer ID");
+  const uniqueIds = Array.from(new Set(offerIds));
+  for (const oid of uniqueIds) {
+    const offer = currentState.offers.get(oid);
+    if (offer === undefined) throw new KernelError("MISSING_ENTITY", `Missing offer ${oid}`);
+    if (offer.status !== "rejected") throw new KernelError("INVALID_OFFER_STATE", `Offer ${oid} is ${offer.status}`);
+  }
+  return replayWithRetractions(
+    seedState,
+    currentState,
+    currentState.retractedTxIds,
+    currentState.undoStack,
+    currentState.redoStack,
+    { kind: "unreject_offers", offerIds: uniqueIds },
+  );
+}
+
 function replayWithRetractions(seedState: KernelState, currentState: KernelState, nextRetracted: ReadonlySet<TxId>, nextUndoStack: readonly TxId[], nextRedoStack: readonly TxId[], appendedEntry: JournalEntry): KernelState {
   let replay: KernelState = { ...seedState, nextRevision: seedState.nextRevision };
   const [nextOrphaned, offers, proposalsMap, rejections] = [new Set<TxId>(), new Map<OfferId, Offer>(), new Map<OfferProposalId, OfferProposal>(), [] as RejectedSuppression[]];
   const replayList = currentState.journal.length > 0 ? currentState.journal : currentState.trace.map((tx): JournalEntry => ({ kind: "tx", tx }));
+  const cancelledRejections = computeCancelledRejections(
+    appendedEntry.kind === "unreject_offers" ? [...replayList, appendedEntry] : replayList,
+  );
 
-  for (const item of replayList) {
+  for (let idx = 0; idx < replayList.length; idx++) {
+    const item = replayList[idx]!;
     if (item.kind === "publish_offers") {
       for (const rec of item.offers) {
         offers.set(rec.id, { ...rec, status: "pending" });
@@ -837,8 +875,10 @@ function replayWithRetractions(seedState: KernelState, currentState: KernelState
         }
       }
     } else if (item.kind === "reject_offers") {
+      const cancelledAtIdx = cancelledRejections.get(idx);
       const validIds: OfferId[] = [];
       for (const oid of item.offerIds) {
+        if (cancelledAtIdx?.has(oid)) continue;
         const target = offers.get(oid);
         if (target) {
           offers.set(oid, { ...target, status: "rejected", resolvedByOfferId: oid });
@@ -973,17 +1013,23 @@ export function extractRecentEdits(seedState: KernelState, state: KernelState, m
   const publishedOffers = new Map<OfferId, PublishedOfferRecord>();
   const edits: RecentEdit[] = [];
   const entries = state.journal.length > 0 ? state.journal : state.trace.map((tx): JournalEntry => ({ kind: "tx", tx }));
+  const cancelledRejections = computeCancelledRejections(entries);
 
-  for (const entry of entries) {
+  for (let idx = 0; idx < entries.length; idx++) {
+    const entry = entries[idx]!;
     if (entry.kind === "publish_offers") {
       for (const rec of entry.offers) publishedOffers.set(rec.id, rec);
     } else if (entry.kind === "reject_offers") {
+      const cancelledAtIdx = cancelledRejections.get(idx);
+      const activeIds: OfferId[] = [];
       const rejectedOffers: Array<{ readonly id: OfferId; readonly scope: OfferScope; readonly delta: StateDelta }> = [];
       for (const oid of entry.offerIds) {
+        if (cancelledAtIdx?.has(oid)) continue;
+        activeIds.push(oid);
         const rec = publishedOffers.get(oid) ?? state.offers.get(oid);
         if (rec !== undefined) rejectedOffers.push({ id: rec.id, scope: rec.scope, delta: rec.delta });
       }
-      edits.push({ kind: "reject_offers", offerIds: [...entry.offerIds], rejectedOffers });
+      if (activeIds.length > 0) edits.push({ kind: "reject_offers", offerIds: activeIds, rejectedOffers });
     } else if (entry.kind === "tx") {
       const tx = entry.tx;
       if (state.retractedTxIds.has(tx.txId) || state.orphanedTxIds.has(tx.txId)) continue;
@@ -1010,6 +1056,7 @@ export function extractRecentEdits(seedState: KernelState, state: KernelState, m
 export function applyJournalEntry(seedState: KernelState, state: KernelState, entry: JournalEntry): KernelState {
   if (entry.kind === "publish_offers") return applyPublishOffersRecords(state, entry.offers, entry.proposals).state;
   if (entry.kind === "reject_offers") return applyRejectOffersInState(state, entry.offerIds);
+  if (entry.kind === "unreject_offers") return applyUnrejectOffersInState(seedState, state, entry.offerIds);
   if (entry.kind === "retract") return retractTransactionInState(seedState, state, entry.targetTxId, entry.viaUndo === true ? { viaUndo: true } : undefined);
   if (entry.kind === "unretract") return unretractTransactionInState(seedState, state, entry.targetTxId, entry.viaRedo === true ? { viaRedo: true } : undefined);
   const tx = entry.tx;

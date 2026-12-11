@@ -1,3 +1,7 @@
+// Formal specification of the v2 DAG scheduler algebra (lane cancellation, generation fencing,
+// ref-counted shared tasks, and read-stamp/rejection cache invalidation) — NOT the forthcoming
+// Rhythm-Grammar IR. `SoundsNode` remains parked/optional pending POC validation
+// (`d-poc-before-kernel-trim-20261207`); DAG topology will evolve once `M0` grammar-space freezes.
 module scheduler_model {
   type DagNode =
     | Evidence

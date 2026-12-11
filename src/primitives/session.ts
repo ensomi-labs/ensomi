@@ -1,10 +1,11 @@
 import {
-  applyAcceptOffersInState, applyPublishOffersRecords, applyRejectOffersInState, bumpCounterForOps, bumpEntityCounter,
-  commitTransaction, createInitialKernelState, dedupSoundAnchors, extractRecentEdits, foldKernelJournal, normalizeOfferScope,
-  previewOffersInState, retractTransactionInState, unretractTransactionInState, validateOffersInState,
+  applyAcceptOffersInState, applyPublishOffersRecords, applyRejectOffersInState, applyUnrejectOffersInState,
+  bumpCounterForOps, bumpEntityCounter, commitTransaction, createInitialKernelState, dedupSoundAnchors,
+  extractRecentEdits, foldKernelJournal, normalizeOfferScope, previewOffersInState, retractTransactionInState,
+  unretractTransactionInState, validateOffersInState,
 } from "../kernel/engine.ts";
 import { DagScheduler, type SnapCandidate, type SpecialistRegistry } from "../kernel/scheduler.ts";
-import { createConstraintsSignal } from "../signals/constraints.ts";
+import { createCompletionSignal, createConstraintsSignal } from "../signals/constraints.ts";
 import { createOfferSignals } from "../signals/offers.ts";
 import { ReactiveKernelStore, type TrackedReader, findSegment, isOfferSuppressed } from "../signals/store.ts";
 import {
@@ -97,6 +98,34 @@ export interface SnapBarResult {
   readonly trigger?: SignalTrigger;
 }
 
+/**
+ * Semantic UI interaction door for beat creation and edits (`C2`).
+ *
+ * - `"coarse"` (`observe`, unbound): rough clicks/taps/drags whose raw timestamps feed the
+ *   upstream Human Intent Interpretation Layer (lifting edits + `recentEdits` into typed
+ *   rhythm-grammar soft constraints, NOT literal 1D Gaussian curve wells).
+ * - `"free_pin"` (`clamp`, unbound): explicit `0 µs` user pin with zero acoustic re-snapping.
+ * - `"cue_snap"` (`clamp`, `boundTo` anchor): explicit onset-cue snap (only when confidence-gated).
+ *
+ * Note: omitting `door` on low-level `placeBeat` / `move` still defaults `intent` to `"clamp"`
+ * strictly for Quint ITF backward compatibility; rough UI callers must pass `door: "coarse"` (or
+ * use `placeCoarseBeat` / `moveBeatCoarse`).
+ */
+export type BeatEditDoor = "coarse" | "free_pin" | "cue_snap";
+
+export interface BeatDoorPolicy {
+  readonly door: BeatEditDoor;
+  readonly intent: ConstraintIntent;
+  readonly clearBinding: boolean;
+  readonly requiresSoundBinding: boolean;
+}
+
+export function resolveBeatDoorPolicy(door: BeatEditDoor): BeatDoorPolicy {
+  if (door === "coarse") return { door, intent: "observe", clearBinding: true, requiresSoundBinding: false };
+  if (door === "free_pin") return { door, intent: "clamp", clearBinding: true, requiresSoundBinding: false };
+  return { door, intent: "clamp", clearBinding: false, requiresSoundBinding: true };
+}
+
 export interface KernelSessionOptions {
   readonly audio: AudioBinding;
   readonly rootSegmentId?: SegmentId;
@@ -182,6 +211,15 @@ export function resolveBarSnap(state: KernelState, bar: SnapBarTarget, options: 
   return { bar, atUs: best.atUs, candidate: best, distanceUs: us(Math.abs(best.atUs - originUs)) };
 }
 
+/**
+ * Ranks nearest semantic bar-snap candidates before and after `originUs`.
+ *
+ * - `sound_start` / `sound_end` targets are parked (`d-poc-before-kernel-trim-20261207`) and
+ *   retained untouched pending rhythm-tracking POC validation.
+ * - Callers and landmark specialists MUST apply weak-transient confidence gating and abstain in
+ *   favor of `Free Pin` on soft-attack / low-salience audio (Probe 3 falsified naive onset
+ *   snapping on weak transients at `51.7–56.2 ms` MAE vs. `28.7 ms` null).
+ */
 export function resolveSemanticBarSnaps(
   state: KernelState,
   bar: SnapBarTarget,
@@ -304,6 +342,7 @@ export function createKernelSession(options: KernelSessionOptions) {
   const computeStats = { constraints: 0, offerStates: 0 };
 
   const compileConstraints = createConstraintsSignal(store, () => { computeStats.constraints += 1; });
+  const completionStatus = createCompletionSignal(store);
   const { offerStates, actionableOffers, proposalStates, actionableProposals } = createOfferSignals(store, () => { computeStats.offerStates += 1; });
   const allRecentEdits = store.createDerived(() => {
     store.traceSig(); store.retractedSig(); store.orphanedSig(); store.rejectionsSig();
@@ -341,7 +380,7 @@ export function createKernelSession(options: KernelSessionOptions) {
   if (options.journal === undefined || options.journal.length === 0) emitTrigger("song_open", rangeUs(0, options.audio.durationUs), "session_open");
 
   const session = {
-    store, scheduler, compileConstraints, offerStates, actionableOffers, proposalStates, actionableProposals, computeStats,
+    store, scheduler, compileConstraints, completionStatus, offerStates, actionableOffers, proposalStates, actionableProposals, computeStats,
     triggers: triggers as readonly SignalTrigger[],
     getState: () => store.state,
     getJournal: () => store.state.journal,
@@ -384,10 +423,80 @@ export function createKernelSession(options: KernelSessionOptions) {
       return emitTrigger("heavy_recompute", rangeUs(0, store.state.audio.durationUs), "apply_draft");
     },
 
-    placeBeat(params: { id?: BeatId; atUs: Us; intent?: ConstraintIntent | null; flags?: BeatFlags; provenanceKind?: ProvenanceKind }) {
+    /**
+     * Places a flat materialized beat in the kernel.
+     *
+     * Note: when `door` and `intent` are both omitted, `intent` defaults to `"clamp"` strictly for
+     * Quint ITF backward compatibility. Rough UI clicks/taps MUST pass `door: "coarse"` (or call
+     * `placeCoarseBeat`) so they commit as `"observe"` and feed the upstream Human Intent
+     * Interpretation Layer (not literal 1D Gaussian wells).
+     */
+    placeBeat(params: { id?: BeatId; atUs: Us; intent?: ConstraintIntent | null; door?: "coarse" | "free_pin"; flags?: BeatFlags; provenanceKind?: ProvenanceKind }) {
       const { id, nextCounter } = allocId("beat", params.id);
-      const tid = commitUser("placeBeat", [{ kind: "upsert_beat", id, atUs: params.atUs, provenanceKind: params.provenanceKind ?? "user", intent: params.intent === undefined ? "clamp" : params.intent, ...(params.flags !== undefined ? { flags: params.flags } : {}) }], [], [id], nextCounter);
+      const resolvedIntent = params.door !== undefined ? resolveBeatDoorPolicy(params.door).intent : (params.intent === undefined ? "clamp" : params.intent);
+      const tid = commitUser("placeBeat", [{ kind: "upsert_beat", id, atUs: params.atUs, provenanceKind: params.provenanceKind ?? "user", intent: resolvedIntent, ...(params.flags !== undefined ? { flags: params.flags } : {}) }], [], [id], nextCounter);
       return { id, txId: tid, trigger: emitTrigger("micro_assist", rangeUs(params.atUs, params.atUs), "place_beat") };
+    },
+
+    /**
+     * Places a rough UI beat via `door: "coarse"` (`intent: "observe"`, unbound).
+     *
+     * Feeds the upstream Human Intent Interpretation Layer (lifting edits into typed rhythm-grammar
+     * soft constraints rather than literal 1D Gaussian wells) while allowing unchallenged solver
+     * refinement.
+     */
+    placeCoarseBeat(params: { id?: BeatId; atUs: Us; flags?: BeatFlags; provenanceKind?: ProvenanceKind }) {
+      return session.placeBeat({ ...params, door: "coarse" });
+    },
+
+    moveBeatCoarse(params: { id: BeatId; atUs: Us }) {
+      return session.move({ kind: "beat", id: params.id, atUs: params.atUs, door: "coarse" });
+    },
+
+    /**
+     * Places or moves a beat via `door: "free_pin"` (`intent: "clamp"`, `boundTo` cleared).
+     *
+     * Enforces an explicit `0 µs` non-snapback pin (blocking unchallenged offers via
+     * `PROTECTED_CLAMP`) for virtual beats, weak-transient regions, or deliberate micro-timing feel.
+     */
+    freePinBeat(
+      params:
+        | { readonly id: BeatId; readonly atUs?: Us; readonly flags?: BeatFlags; readonly provenanceKind?: ProvenanceKind }
+        | { readonly id?: BeatId; readonly atUs: Us; readonly flags?: BeatFlags; readonly provenanceKind?: ProvenanceKind },
+    ): { id: BeatId; txId: TxId; changed: boolean; trigger?: SignalTrigger } {
+      const st = store.state;
+      if (params.id !== undefined && st.beats.has(params.id)) {
+        const existing = st.beats.get(params.id)!;
+        const targetAtUs = params.atUs !== undefined ? (params.atUs > st.audio.durationUs ? st.audio.durationUs : params.atUs) : existing.atUs;
+        const bindingChanges = existing.boundTo !== undefined;
+        const intentChanges = existing.intent !== "clamp" || existing.provenance.kind !== "user";
+        const flagsChange = params.flags !== undefined && params.flags !== existing.flags;
+        if (targetAtUs === existing.atUs && !bindingChanges && !intentChanges && !flagsChange) {
+          return { id: existing.id, txId: st.nextTxId, changed: false };
+        }
+        const tid = commitUser(
+          "freePinBeat",
+          [{ kind: "upsert_beat", id: existing.id, atUs: targetAtUs, provenanceKind: params.provenanceKind ?? "user", intent: "clamp", boundTo: null, ...(params.flags !== undefined ? { flags: params.flags } : {}) }],
+          [existing.id],
+        );
+        return {
+          id: existing.id,
+          txId: tid,
+          changed: true,
+          trigger: emitTrigger("micro_assist", rangeUs(Math.min(existing.atUs, targetAtUs), Math.max(existing.atUs, targetAtUs)), "free_pin_beat"),
+        };
+      }
+      if (params.atUs === undefined) {
+        throw new KernelError("MISSING_ENTITY", `Missing beat ${params.id}`);
+      }
+      const res = session.placeBeat({
+        ...(params.id !== undefined ? { id: params.id } : {}),
+        atUs: params.atUs,
+        door: "free_pin",
+        ...(params.flags !== undefined ? { flags: params.flags } : {}),
+        ...(params.provenanceKind !== undefined ? { provenanceKind: params.provenanceKind } : {}),
+      });
+      return { id: res.id, txId: res.txId, changed: true, trigger: res.trigger };
     },
 
     placeUnbeat(params: { id?: UnbeatId; atUs: Us; captureRadiusUs?: Us | number; intent?: ConstraintIntent | null }) {
@@ -430,9 +539,17 @@ export function createKernelSession(options: KernelSessionOptions) {
       return { id, leftSegmentId, rightSegmentId, txId: tid, trigger: emitTrigger("heavy_recompute", rangeUs(params.atUs, params.atUs), "place_boundary") };
     },
 
+    /**
+     * Moves an existing beat, unbeat, boundary, or parked `Sound` bar.
+     *
+     * Note: when `door` and `intent` are both omitted, `intent` defaults to `"clamp"` strictly for
+     * Quint ITF backward compatibility. Rough UI beat drags MUST pass `door: "coarse"` (or call
+     * `moveBeatCoarse`) so they commit as `"observe"` (clearing stale `boundTo`) and feed the
+     * upstream Human Intent Interpretation Layer rather than literal 1D Gaussian wells.
+     */
     move(
       target:
-        | { readonly kind: "beat"; readonly id: BeatId; readonly atUs: Us; readonly intent?: ConstraintIntent | null }
+        | { readonly kind: "beat"; readonly id: BeatId; readonly atUs: Us; readonly intent?: ConstraintIntent | null; readonly unbind?: boolean; readonly door?: "coarse" | "free_pin" }
         | { readonly kind: "unbeat"; readonly id: UnbeatId; readonly atUs: Us; readonly intent?: ConstraintIntent | null }
         | { readonly kind: "boundary"; readonly id: BoundaryId; readonly atUs: Us; readonly intent?: ConstraintIntent | null }
         | { readonly kind: "sound"; readonly id: SoundId; readonly startUs?: Us; readonly endUs?: Us; readonly endKind?: SoundEndKind; readonly intent?: ConstraintIntent | null },
@@ -444,9 +561,24 @@ export function createKernelSession(options: KernelSessionOptions) {
         const b = st.beats.get(target.id);
         if (b === undefined) throw new KernelError("MISSING_ENTITY", `Missing beat ${target.id}`);
         const c = clamp(target.atUs);
-        return c === b.atUs && target.intent === undefined
+        const policy = target.door !== undefined ? resolveBeatDoorPolicy(target.door) : undefined;
+        const beatIntent = policy !== undefined ? policy.intent : intent;
+        const shouldUnbind = target.unbind === true || (policy?.clearBinding ?? false);
+        const intentExplicit = target.intent !== undefined || target.door !== undefined;
+        const bindingChanges = shouldUnbind && b.boundTo !== undefined;
+        const normalizedIntent = beatIntent === null ? undefined : beatIntent;
+        const intentChanges = intentExplicit && (b.intent !== normalizedIntent || b.provenance.kind !== "user");
+        return c === b.atUs && !intentChanges && !bindingChanges
           ? { txId: st.nextTxId, changed: false }
-          : { txId: commitUser("moveBeat", [{ kind: "upsert_beat", id: b.id, atUs: c, provenanceKind: "user", intent }], [b.id]), changed: true, trigger: emitTrigger("micro_assist", rangeUs(Math.min(b.atUs, c), Math.max(b.atUs, c)), "move_beat") };
+          : {
+              txId: commitUser(
+                "moveBeat",
+                [{ kind: "upsert_beat", id: b.id, atUs: c, provenanceKind: "user", intent: beatIntent, ...(shouldUnbind ? { boundTo: null } : {}) }],
+                [b.id],
+              ),
+              changed: true,
+              trigger: emitTrigger("micro_assist", rangeUs(Math.min(b.atUs, c), Math.max(b.atUs, c)), "move_beat"),
+            };
       }
       if (target.kind === "unbeat") {
         const u = st.unbeats.get(target.id);
@@ -481,6 +613,13 @@ export function createKernelSession(options: KernelSessionOptions) {
       };
     },
 
+    /**
+     * Session facade over `resolveSemanticBarSnaps`.
+     *
+     * `sound_start` / `sound_end` targets are parked (`d-poc-before-kernel-trim-20261207`). Callers
+     * and specialists MUST apply weak-transient confidence gating and abstain in favor of `Free Pin`
+     * on soft-attack / low-salience audio (Probe 3 falsified naive onset snapping on weak transients).
+     */
     suggestBarSnaps(bar: SnapBarTarget, snapOptions?: ResolveSemanticBarSnapsOptions): SemanticBarSnapsResult {
       return resolveSemanticBarSnaps(store.state, bar, snapOptions);
     },
@@ -955,6 +1094,18 @@ export function createKernelSession(options: KernelSessionOptions) {
     },
     rejectOffer(offerId: OfferId) {
       return session.rejectOffers([offerId]);
+    },
+
+    unrejectOffers(offerIds: readonly OfferId[]) {
+      const next = applyUnrejectOffersInState(seedState, store.state, offerIds);
+      commitNextState(next);
+      const uniqueIds = Array.from(new Set(offerIds));
+      const lane: SignalLane = uniqueIds.length > 0 && uniqueIds.every((id) => next.offers.get(id)?.lane === "micro_assist") ? "micro_assist" : "heavy_recompute";
+      const trigger = emitTrigger(lane, boundingOfferRange(next, uniqueIds), "unreject_offers");
+      return { unrejectedOfferIds: uniqueIds as readonly OfferId[], trigger };
+    },
+    unrejectOffer(offerId: OfferId) {
+      return session.unrejectOffers([offerId]);
     },
 
     undo(): { changed: boolean; txId?: TxId } {

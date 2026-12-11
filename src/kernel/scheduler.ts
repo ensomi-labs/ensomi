@@ -6,6 +6,16 @@ import type {
 } from "../types/index.ts";
 import { createInitialKernelState, extractRecentEdits } from "./engine.ts";
 
+/**
+ * Current v2 scheduler DAG node IDs.
+ *
+ * - `sounds` is parked/optional (`d-poc-before-kernel-trim-20261207`): retained pending POC and
+ *   defaults to `[]` when no handler is registered.
+ * - Specialists consuming `ctx.constraints` + `ctx.recentEdits` must run an explicit Human Intent
+ *   Interpretation step over structured rhythm grammar rather than treating `ctx.constraints` as
+ *   literal 1D beat-curve bumps.
+ * - This DAG topology will evolve once the `M0` grammar-space specification freezes.
+ */
 export type DagNodeId = "evidence" | "landmarks" | "sounds" | "segmentation" | "progression" | "propagation";
 
 export interface SnapCandidate {
@@ -94,6 +104,11 @@ function computeKeptSetKey(state: KernelState): string {
   return [...segKeys, ...spanKeys].join(",");
 }
 
+// Current v2 dependency graph: `sounds` is parked/optional (defaults to `[]` when unregistered;
+// retained pending POC). Constraint-consuming nodes (`segmentation`, `progression`, `propagation`)
+// must interpret `ctx.constraints` + `ctx.recentEdits` into typed rhythm-grammar soft constraints
+// rather than consuming pointwise offsets as literal 1D curve bumps; topology will evolve once the
+// `M0` grammar-space spec freezes.
 const NODE_DEPS: Record<DagNodeId, readonly DagNodeId[]> = {
   evidence: [],
   landmarks: ["evidence"],

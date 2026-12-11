@@ -1,3 +1,8 @@
+// Formal specification of the v2 epistemic lock, append-only journal, selective retraction, and
+// 3-layer offer-DAG algebra — NOT the forthcoming Rhythm-Grammar IR (`KeyframeWarpIR` / `MicroSpan`).
+// `QSound` / `SoundsNode` surfaces remain parked untouched pending POC validation
+// (`d-poc-before-kernel-trim-20261207`). Note: TS-side `unreject_offers` (`applyUnrejectOffersInState`)
+// is not yet modeled in `QJournalEntry` ahead of Quint sync.
 module kernel {
   import scheduler_model.* from "./scheduler"
 
