@@ -1,0 +1,1282 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Ensomi Labs
+
+//! Non-destructive `KeepOverlay` operations (`apply_keep`, `reopen_keep`, `seed_base_from_keep`),
+//! `C5` bounded-scope splice (`splice_c5_patch`), and `P8` global shift (`shift_ir`).
+//!
+//! Closes Wave 5 Caveats:
+//! - `R01`: `splice_c5_patch` partitions & remaps `ov.frozen_beats.{curves, beats}` and
+//!   `ov.frozen_micro.{events, badges}` falling on out-of-scope flanks (`< s_lo` / `>= s_hi`)
+//!   onto `left_id` / `right_id`.
+//! - `R02(b)`: `splice_c5_patch` sets split `right_id.junction_from_prev` from the immediately
+//!   preceding element in sorted `base_timeline` (`Continuous` iff adjacent `PulseEpoch`, else `PostBreak`).
+//! - `R04`: `reopen_keep` remains purely non-destructive (matching `spec/kernel.qnt:applyReopenKeepStrip`),
+//!   with composable `seed_base_from_keep` for HITL callers that want to materialize frozen state first.
+
+use crate::curve::{
+    active_swing, build_swing_index, compute_epoch_segments, eval_epoch_segs_us, swing_warp_frac,
+    time_to_q_bounds_on_segs,
+};
+use crate::rational::{Frac128, Rational};
+use crate::render::{
+    intersect_windows_half_open, merge_ranges, owner_index, render_unchecked,
+    subtract_windows_half_open, winning_windows,
+};
+use crate::types::{
+    AltReadingSummary, BeatKeyframe, BeatObservationMask, BreakSpan, C5Patch, CueSnapLock,
+    FreePinLock, FrozenBeatsSlice, FrozenCurveSegment, FrozenMicroSlice, InterpMode, Junction,
+    KeepLayer, KeepOverlay, KeepStage, MotifInstance, PointLocks, PulseEpoch, Realization, Regime,
+    RenderedBeat, RhythmGrammarV2, SparseRhythmEvent, StandaloneBeat, TimeFieldSpan, TimeWindow,
+    TimelineElement, UnbeatLock,
+};
+use std::collections::{HashMap, HashSet};
+
+fn clip_curve_range(
+    rng: (i64, i64),
+    end_inc: bool,
+    lo: i64,
+    hi: i64,
+) -> Option<((i64, i64), bool)> {
+    let c_lo = rng.0.max(lo);
+    if end_inc {
+        let c_hi = rng.1.min(hi);
+        if c_lo <= c_hi {
+            Some(((c_lo, c_hi), true))
+        } else {
+            None
+        }
+    } else if hi < rng.1 {
+        if c_lo <= hi {
+            Some(((c_lo, hi), true))
+        } else {
+            None
+        }
+    } else if c_lo < rng.1 {
+        Some(((c_lo, rng.1), false))
+    } else {
+        None
+    }
+}
+
+fn clip_curve_half_open_slice(
+    rng: (i64, i64),
+    end_inc: bool,
+    lo_opt: Option<i64>,
+    hi_excl_opt: Option<i64>,
+) -> Option<((i64, i64), bool)> {
+    let mut a = rng.0;
+    let mut b = rng.1;
+    let mut inc = end_inc;
+    if let Some(lo) = lo_opt {
+        a = a.max(lo);
+    }
+    if let Some(hi_excl) = hi_excl_opt
+        && b >= hi_excl
+    {
+        b = hi_excl;
+        inc = false;
+    }
+    if (inc && a <= b) || (!inc && a < b) {
+        Some(((a, b), inc))
+    } else {
+        None
+    }
+}
+
+pub fn apply_keep_unchecked(
+    doc: &RhythmGrammarV2,
+    keep_id: &str,
+    range_us: (i64, i64),
+    layers: &[KeepLayer],
+    stage: KeepStage,
+) -> RhythmGrammarV2 {
+    let mut out = doc.clone();
+    let (lo, hi) = range_us;
+    let win = TimeWindow::new(lo, hi);
+    let cur = render_unchecked(&out);
+    let has_beats = layers.contains(&KeepLayer::Beats);
+    let has_micro = layers.contains(&KeepLayer::Micro);
+
+    let fb = if has_beats {
+        let mut curves: Vec<FrozenCurveSegment> = Vec::new();
+        let mut seen: HashSet<(String, Rational, Rational)> = HashSet::new();
+
+        for ov in out.overlays.iter().rev() {
+            if let Some(ref ov_fb) = ov.frozen_beats {
+                for s in &ov_fb.curves {
+                    let Some(((c_lo, c_hi), c_inc)) =
+                        clip_curve_range(s.clip_range_us, s.end_inclusive, lo, hi)
+                    else {
+                        continue;
+                    };
+                    let s_t0 = s.at_us0.floor_half_up();
+                    let s_t1 = s.at_us1.floor_half_up();
+                    let in_span = s_t1 >= c_lo && if c_inc { s_t0 <= c_hi } else { s_t0 < c_hi };
+                    if in_span && seen.insert((s.epoch_id.clone(), s.q_ref0, s.q_ref1)) {
+                        let mut cs = s.clone();
+                        cs.clip_range_us = (c_lo, c_hi);
+                        cs.end_inclusive = c_inc;
+                        curves.push(cs);
+                    }
+                }
+            }
+        }
+
+        for el in &out.base_timeline {
+            if let TimelineElement::PulseEpoch(ep) = el {
+                let Some(((c_lo, c_hi), c_inc)) =
+                    clip_curve_range(ep.range_us, ep.end_inclusive, lo, hi)
+                else {
+                    continue;
+                };
+                for s in compute_epoch_segments(ep) {
+                    let s_t0 = s.at_us0.floor_half_up();
+                    let s_t1 = s.at_us1.floor_half_up();
+                    let in_span = s_t1 >= c_lo && if c_inc { s_t0 <= c_hi } else { s_t0 < c_hi };
+                    if in_span && seen.insert((s.epoch_id.clone(), s.q_ref0, s.q_ref1)) {
+                        let mut cs = s;
+                        cs.clip_range_us = (c_lo, c_hi);
+                        cs.end_inclusive = c_inc;
+                        curves.push(cs);
+                    }
+                }
+            }
+        }
+
+        let pre_beats: Vec<RenderedBeat> = cur
+            .beats
+            .iter()
+            .filter(|b| win.contains(b.at_us))
+            .map(|b| RenderedBeat {
+                epoch_id: b.epoch_id.clone(),
+                q: b.q,
+                at_us: b.at_us,
+                sample: b.sample,
+                hold_us: b.hold_us,
+                downbeat: b.downbeat,
+                realization: if b.p_anchored >= 0.5 {
+                    Realization::Anchored
+                } else {
+                    Realization::Virtual
+                },
+                p_anchored: b.p_anchored,
+                dominant_channel: b.dominant_channel.clone(),
+                is_standalone: b.is_standalone,
+                displaced_by_q: if has_micro { b.displaced_by_q } else { None },
+            })
+            .collect();
+
+        let breaks = merge_ranges(&intersect_windows_half_open(&cur.break_ranges_us, &[win]));
+        Some(FrozenBeatsSlice {
+            windows: vec![win],
+            beats: pre_beats,
+            breaks,
+            curves,
+        })
+    } else {
+        None
+    };
+
+    let fm = if has_micro {
+        let mut clipped_badges = Vec::new();
+        for b in &cur.l2_badges {
+            for (b_lo, b_hi) in intersect_windows_half_open(&[b.range_us], &[win]) {
+                let mut cb = b.clone();
+                cb.range_us = (b_lo, b_hi);
+                clipped_badges.push(cb);
+            }
+        }
+        let events = cur
+            .rhythm_events
+            .into_iter()
+            .filter(|e| win.contains(e.at_us))
+            .collect();
+        Some(FrozenMicroSlice {
+            windows: vec![win],
+            events,
+            badges: clipped_badges,
+        })
+    } else {
+        None
+    };
+
+    out.overlays.push(KeepOverlay {
+        id: keep_id.to_string(),
+        range_us: (lo, hi),
+        stage,
+        frozen_beats: fb,
+        frozen_micro: fm,
+    });
+    out
+}
+
+/// Pure non-destructive closed-interval subtraction on Z (`F04`, `R04`, matches `spec/kernel.qnt:applyReopenKeepStrip`).
+pub fn reopen_keep(
+    doc: &RhythmGrammarV2,
+    sub_range_us: (i64, i64),
+    layers: &[KeepLayer],
+) -> RhythmGrammarV2 {
+    let mut out = doc.clone();
+    let sub = TimeWindow::new(sub_range_us.0, sub_range_us.1);
+    if sub.is_empty() {
+        return out;
+    }
+    let has_beats = layers.contains(&KeepLayer::Beats);
+    let has_micro = layers.contains(&KeepLayer::Micro);
+    let mut nxt = Vec::with_capacity(out.overlays.len());
+
+    for mut ov in out.overlays {
+        if has_beats && let Some(mut fb) = ov.frozen_beats.take() {
+            let nw: Vec<TimeWindow> = fb
+                .windows
+                .into_iter()
+                .flat_map(|w| w.subtract(sub))
+                .collect();
+            if !nw.is_empty() {
+                fb.windows = nw;
+                ov.frozen_beats = Some(fb);
+            }
+        }
+        if has_micro && let Some(mut fm) = ov.frozen_micro.take() {
+            let nw: Vec<TimeWindow> = fm
+                .windows
+                .into_iter()
+                .flat_map(|w| w.subtract(sub))
+                .collect();
+            if !nw.is_empty() {
+                fm.windows = nw;
+                ov.frozen_micro = Some(fm);
+            }
+        }
+        if ov.frozen_beats.is_some() || ov.frozen_micro.is_some() {
+            nxt.push(ov);
+        }
+    }
+    out.overlays = nxt;
+
+    if has_beats {
+        let mut live_ep_ids: HashSet<String> = out
+            .base_timeline
+            .iter()
+            .filter_map(|el| match el {
+                TimelineElement::PulseEpoch(ep) => Some(ep.id.clone()),
+                _ => None,
+            })
+            .collect();
+        for ov in &out.overlays {
+            if let Some(ref fb) = ov.frozen_beats {
+                live_ep_ids.extend(fb.curves.iter().map(|s| s.epoch_id.clone()));
+            }
+        }
+        out.base_l2
+            .time_fields
+            .retain(|tf| live_ep_ids.contains(&tf.epoch_id));
+        out.base_l2
+            .instances
+            .retain(|i| live_ep_ids.contains(&i.epoch_id));
+        out.base_l2
+            .sparse_events
+            .retain(|s| live_ep_ids.contains(&s.epoch_id));
+        for s in &mut out.base_l2.sparse_events {
+            if s.resolves_epoch_id
+                .as_ref()
+                .is_some_and(|re| !live_ep_ids.contains(re))
+            {
+                s.resolves_epoch_id = None;
+            }
+        }
+    }
+    out
+}
+
+fn prune_pchip_stencil(kfs: &[BeatKeyframe], lo: i64, hi: i64) -> Vec<BeatKeyframe> {
+    let n = kfs.len();
+    let ov: Vec<usize> = (0..n.saturating_sub(1))
+        .filter(|&i| kfs[i + 1].at_us.floor_half_up() >= lo && kfs[i].at_us.floor_half_up() <= hi)
+        .collect();
+    if n <= 3 || ov.is_empty() {
+        return kfs.to_vec();
+    }
+    let s = ov[0].saturating_sub(1);
+    let e = (ov[ov.len() - 1] + 2).min(n - 1);
+    let start_idx = if ov[ov.len() - 1] + 1 == n - 1 {
+        s.min(n.saturating_sub(3))
+    } else {
+        s
+    };
+    let end_idx = if ov[0] == 0 { e.max((n - 1).min(2)) } else { e };
+    kfs[start_idx..=end_idx].to_vec()
+}
+
+fn alloc_id(base: &str, suffix: &str, used: &mut HashSet<String>) -> String {
+    let cand = format!("{base}_{suffix}");
+    if used.insert(cand.clone()) {
+        return cand;
+    }
+    let mut k = 2usize;
+    loop {
+        let next = format!("{base}_{suffix}{k}");
+        if used.insert(next.clone()) {
+            return next;
+        }
+        k += 1;
+    }
+}
+
+pub fn splice_c5_patch_unchecked(
+    doc: &RhythmGrammarV2,
+    scope_us: (i64, i64),
+    patch: C5Patch,
+) -> RhythmGrammarV2 {
+    let mut out = doc.clone();
+    let (s_lo, s_hi) = scope_us;
+
+    let mut used_tl_ids: HashSet<String> = out
+        .base_timeline
+        .iter()
+        .map(|el| el.id().to_string())
+        .chain(patch.timeline.iter().map(|el| el.id().to_string()))
+        .collect();
+    for ov in &out.overlays {
+        used_tl_ids.insert(ov.id.clone());
+        if let Some(ref fb) = ov.frozen_beats {
+            used_tl_ids.extend(fb.curves.iter().map(|s| s.epoch_id.clone()));
+            used_tl_ids.extend(fb.beats.iter().map(|b| b.epoch_id.clone()));
+        }
+        if let Some(ref fm) = ov.frozen_micro {
+            used_tl_ids.extend(fm.events.iter().map(|e| e.epoch_id.clone()));
+        }
+    }
+
+    let mut used_l2_ids: HashSet<String> = out
+        .base_l2
+        .time_fields
+        .iter()
+        .map(|tf| tf.id.clone())
+        .chain(out.base_l2.instances.iter().map(|i| i.id.clone()))
+        .chain(out.base_l2.sparse_events.iter().map(|s| s.id.clone()))
+        .collect();
+    if let Some(ref pl2) = patch.l2 {
+        used_l2_ids.extend(pl2.time_fields.iter().map(|tf| tf.id.clone()));
+        used_l2_ids.extend(pl2.instances.iter().map(|i| i.id.clone()));
+        used_l2_ids.extend(pl2.sparse_events.iter().map(|s| s.id.clone()));
+    }
+
+    let orig_sw_by_ep = build_swing_index(&out.base_l2.time_fields);
+    let patch_ids: HashSet<String> = patch
+        .timeline
+        .iter()
+        .map(|el| el.id().to_string())
+        .collect();
+
+    type EpochSplitEntry = (
+        PulseEpoch,
+        Vec<FrozenCurveSegment>,
+        Option<String>,
+        Option<String>,
+    );
+    type SplitQEntry = (Rational, Rational, Vec<(Rational, Rational)>);
+    type SpanPiece = (Rational, Rational, Option<&'static str>);
+
+    let mut new_tl: Vec<TimelineElement> = Vec::new();
+    let mut epoch_splits: HashMap<String, EpochSplitEntry> = HashMap::new();
+    let mut right_flank_ids: HashSet<String> = HashSet::new();
+
+    for el in out.base_timeline.drain(..) {
+        match el {
+            TimelineElement::StandaloneBeat(sb) => {
+                if !(s_lo <= sb.at_us && sb.at_us < s_hi) {
+                    new_tl.push(TimelineElement::StandaloneBeat(sb));
+                }
+            }
+            TimelineElement::BreakSpan(brk) => {
+                if brk.range_us.1 <= s_lo || brk.range_us.0 >= s_hi {
+                    new_tl.push(TimelineElement::BreakSpan(brk));
+                } else {
+                    if brk.range_us.0 < s_lo {
+                        new_tl.push(TimelineElement::BreakSpan(BreakSpan {
+                            id: alloc_id(&brk.id, "L", &mut used_tl_ids),
+                            range_us: (brk.range_us.0, s_lo),
+                        }));
+                    }
+                    if brk.range_us.1 > s_hi {
+                        new_tl.push(TimelineElement::BreakSpan(BreakSpan {
+                            id: alloc_id(&brk.id, "R", &mut used_tl_ids),
+                            range_us: (s_hi, brk.range_us.1),
+                        }));
+                    }
+                }
+            }
+            TimelineElement::PulseEpoch(ep) => {
+                if ep.range_us.1 <= s_lo || ep.range_us.0 >= s_hi {
+                    new_tl.push(TimelineElement::PulseEpoch(ep));
+                } else {
+                    let segs = compute_epoch_segments(&ep);
+                    let has_left = ep.range_us.0 < s_lo;
+                    let has_right = ep.range_us.1 > s_hi;
+                    let mut left_id = None;
+                    let mut right_id = None;
+
+                    if has_left {
+                        let lid = if !patch_ids.contains(&ep.id) {
+                            ep.id.clone()
+                        } else {
+                            alloc_id(&ep.id, "L", &mut used_tl_ids)
+                        };
+                        new_tl.push(TimelineElement::PulseEpoch(PulseEpoch {
+                            id: lid.clone(),
+                            range_us: (ep.range_us.0, s_lo),
+                            keyframes: prune_pchip_stencil(&ep.keyframes, ep.range_us.0, s_lo),
+                            gauge: ep.gauge.clone(),
+                            end_inclusive: false,
+                            regime: ep.regime,
+                            junction_from_prev: ep.junction_from_prev,
+                        }));
+                        left_id = Some(lid);
+                    }
+                    if has_right {
+                        let rid = if has_left || patch_ids.contains(&ep.id) {
+                            alloc_id(&ep.id, "R", &mut used_tl_ids)
+                        } else {
+                            ep.id.clone()
+                        };
+                        right_flank_ids.insert(rid.clone());
+                        new_tl.push(TimelineElement::PulseEpoch(PulseEpoch {
+                            id: rid.clone(),
+                            range_us: (s_hi, ep.range_us.1),
+                            keyframes: prune_pchip_stencil(&ep.keyframes, s_hi, ep.range_us.1),
+                            gauge: ep.gauge.clone(),
+                            end_inclusive: ep.end_inclusive,
+                            regime: ep.regime,
+                            junction_from_prev: Junction::Continuous,
+                        }));
+                        right_id = Some(rid);
+                    }
+                    epoch_splits.insert(ep.id.clone(), (ep, segs, left_id, right_id));
+                }
+            }
+        }
+    }
+
+    new_tl.extend(patch.timeline);
+    new_tl.sort_by_key(TimelineElement::sort_start_us);
+
+    // R02(b): Set split right_id.junction_from_prev from immediately preceding sorted timeline element.
+    for idx in 0..new_tl.len() {
+        let is_right_flank = matches!(
+            &new_tl[idx],
+            TimelineElement::PulseEpoch(ep) if right_flank_ids.contains(&ep.id)
+        );
+        if is_right_flank {
+            let start_us = new_tl[idx].sort_start_us();
+            let junc = if idx == 0 {
+                if start_us == 0 {
+                    Junction::SongStart
+                } else {
+                    Junction::PostBreak
+                }
+            } else if let TimelineElement::PulseEpoch(prev_ep) = &new_tl[idx - 1] {
+                if prev_ep.range_us.1 == start_us {
+                    Junction::Continuous
+                } else {
+                    Junction::PostBreak
+                }
+            } else {
+                Junction::PostBreak
+            };
+            if let TimelineElement::PulseEpoch(ep) = &mut new_tl[idx] {
+                ep.junction_from_prev = junc;
+            }
+        }
+    }
+    out.base_timeline = new_tl;
+
+    let remap_target_epoch = |res_eid: Option<&str>, res_q: Option<Rational>| -> Option<String> {
+        let re = res_eid?;
+        let Some((el_t, segs_t, lid_t, rid_t)) = epoch_splits.get(re) else {
+            return Some(re.to_string());
+        };
+        let Some(rq) = res_q else {
+            return Some(re.to_string());
+        };
+        let qr = (rq.to_frac128() - el_t.gauge.phase_offset.to_frac128())
+            / el_t.gauge.scale.to_frac128();
+        if let Some(t_r) = eval_epoch_segs_us(segs_t, qr) {
+            if t_r < s_lo
+                && let Some(lid) = lid_t
+            {
+                return Some(lid.clone());
+            }
+            if t_r >= s_hi
+                && let Some(rid) = rid_t
+            {
+                return Some(rid.clone());
+            }
+        }
+        Some(re.to_string())
+    };
+
+    // R01: Partition & remap out-of-scope overlay frozen_beats.{curves, beats} & frozen_micro.{events, badges}
+    // onto left_id (< s_lo) and right_id (>= s_hi), while keeping [s_lo, s_hi) on eid.
+    if !epoch_splits.is_empty() {
+        for ov in &mut out.overlays {
+            if let Some(ref mut fb) = ov.frozen_beats {
+                for b in &mut fb.beats {
+                    if !b.is_standalone
+                        && let Some((_, _, lid, rid)) = epoch_splits.get(&b.epoch_id)
+                    {
+                        if b.at_us < s_lo {
+                            if let Some(l) = lid {
+                                b.epoch_id = l.clone();
+                            }
+                        } else if b.at_us >= s_hi
+                            && let Some(r) = rid
+                        {
+                            b.epoch_id = r.clone();
+                        }
+                    }
+                }
+                let old_curves = std::mem::take(&mut fb.curves);
+                for seg in old_curves {
+                    let Some((_, _, lid, rid)) = epoch_splits.get(&seg.epoch_id) else {
+                        fb.curves.push(seg);
+                        continue;
+                    };
+                    let slices: [(Option<i64>, Option<i64>, &str); 3] = [
+                        (
+                            None,
+                            Some(s_lo),
+                            lid.as_deref().unwrap_or(seg.epoch_id.as_str()),
+                        ),
+                        (Some(s_lo), Some(s_hi), seg.epoch_id.as_str()),
+                        (
+                            Some(s_hi),
+                            None,
+                            rid.as_deref().unwrap_or(seg.epoch_id.as_str()),
+                        ),
+                    ];
+                    let s_t0 = seg.at_us0.floor_half_up();
+                    let s_t1 = seg.at_us1.floor_half_up();
+                    for (lo_opt, hi_opt, target_eid) in slices {
+                        if let Some(((c_lo, c_hi), c_inc)) = clip_curve_half_open_slice(
+                            seg.clip_range_us,
+                            seg.end_inclusive,
+                            lo_opt,
+                            hi_opt,
+                        ) {
+                            let in_span =
+                                s_t1 >= c_lo && if c_inc { s_t0 <= c_hi } else { s_t0 < c_hi };
+                            if in_span {
+                                let mut ns = seg.clone();
+                                ns.epoch_id = target_eid.to_string();
+                                ns.clip_range_us = (c_lo, c_hi);
+                                ns.end_inclusive = c_inc;
+                                fb.curves.push(ns);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(ref mut fm) = ov.frozen_micro {
+                for e in &mut fm.events {
+                    if let Some((_, _, lid, rid)) = epoch_splits.get(&e.epoch_id) {
+                        if e.at_us < s_lo {
+                            if let Some(l) = lid {
+                                e.epoch_id = l.clone();
+                            }
+                        } else if e.at_us >= s_hi
+                            && let Some(r) = rid
+                        {
+                            e.epoch_id = r.clone();
+                        }
+                    }
+                    let eff_res =
+                        remap_target_epoch(e.resolves_epoch_id.as_deref(), e.resolves_beat_q);
+                    e.resolves_epoch_id = eff_res.filter(|re| re != &e.epoch_id);
+                }
+                let old_badges = std::mem::take(&mut fm.badges);
+                for b in old_badges {
+                    let Some((_, _, lid, rid)) = epoch_splits.get(&b.epoch_id) else {
+                        fm.badges.push(b);
+                        continue;
+                    };
+                    let (blo, bhi) = b.range_us;
+                    let parts = [
+                        (
+                            blo,
+                            bhi.min(s_lo),
+                            lid.as_deref().unwrap_or(b.epoch_id.as_str()),
+                        ),
+                        (blo.max(s_lo), bhi.min(s_hi), b.epoch_id.as_str()),
+                        (
+                            blo.max(s_hi),
+                            bhi,
+                            rid.as_deref().unwrap_or(b.epoch_id.as_str()),
+                        ),
+                    ];
+                    for (a, c, teid) in parts {
+                        if a < c {
+                            let mut nb = b.clone();
+                            nb.epoch_id = teid.to_string();
+                            nb.range_us = (a, c);
+                            fm.badges.push(nb);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Active in-scope beats-protected windows per original epochId
+    let mut beats_prot_by_ep: HashMap<String, Vec<TimeWindow>> = HashMap::new();
+    for idx in 0..out.overlays.len() {
+        let wins = winning_windows(&out.overlays, idx, KeepLayer::Beats);
+        if let Some(ref fb) = out.overlays[idx].frozen_beats
+            && !wins.is_empty()
+        {
+            for seg in &fb.curves {
+                let c_hi = if seg.end_inclusive {
+                    seg.clip_range_us.1
+                } else {
+                    seg.clip_range_us.1 - 1
+                };
+                if seg.clip_range_us.0 <= c_hi {
+                    for w in &wins {
+                        let lo_w = w.start_us.max(seg.clip_range_us.0);
+                        let hi_w = w.end_us.min(c_hi);
+                        if lo_w <= hi_w {
+                            beats_prot_by_ep
+                                .entry(seg.epoch_id.clone())
+                                .or_default()
+                                .push(TimeWindow::new(lo_w, hi_w));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Precompute q cut bounds and in-scope protected q ranges for each split PulseEpoch
+    let mut split_q_info: HashMap<String, SplitQEntry> = HashMap::new();
+    for (eid, (el, segs, _, _)) in &epoch_splits {
+        let q_lo_ceil = time_to_q_bounds_on_segs(&el.gauge, segs, s_lo).1;
+        let q_hi_floor = time_to_q_bounds_on_segs(&el.gauge, segs, s_hi).0;
+        let mut prot_qr: Vec<(Rational, Rational)> = Vec::new();
+        if let Some(pws) = beats_prot_by_ep.get(eid) {
+            for pw in pws {
+                let p_lo = pw.start_us.max(s_lo);
+                let p_hi = pw.end_us.min(s_hi - 1);
+                if p_lo <= p_hi {
+                    let pq0 = time_to_q_bounds_on_segs(&el.gauge, segs, p_lo).0;
+                    let mut pq1 = time_to_q_bounds_on_segs(&el.gauge, segs, p_hi + 1).1;
+                    if pq1 == time_to_q_bounds_on_segs(&el.gauge, segs, p_hi).0
+                        && let Ok(bumped) =
+                            Rational::from_frac_bounded(pq1.to_frac128() + Frac128::ONE)
+                    {
+                        pq1 = bumped;
+                    }
+                    if pq0 < pq1 {
+                        prot_qr.push((pq0, pq1));
+                    }
+                }
+            }
+        }
+        if !prot_qr.is_empty() {
+            prot_qr.sort_unstable();
+            let mut merged = vec![prot_qr[0]];
+            for &(a, b) in &prot_qr[1..] {
+                let last = merged.last_mut().expect("non-empty");
+                if a <= last.1 {
+                    last.1 = last.1.max(b);
+                } else {
+                    merged.push((a, b));
+                }
+            }
+            prot_qr = merged;
+        }
+        split_q_info.insert(eid.clone(), (q_lo_ceil, q_hi_floor, prot_qr));
+    }
+
+    // Remap / clip observationMasks
+    let mut new_obs = Vec::with_capacity(out.observation_masks.len());
+    for obs in out.observation_masks.drain(..) {
+        let Some((el, segs, lid, rid)) = epoch_splits.get(&obs.epoch_id) else {
+            new_obs.push(obs);
+            continue;
+        };
+        let qr = (Frac128::from_int(obs.q) - el.gauge.phase_offset.to_frac128())
+            / el.gauge.scale.to_frac128();
+        let Some(t_obs) = eval_epoch_segs_us(segs, qr) else {
+            continue;
+        };
+        if t_obs < s_lo {
+            if let Some(l) = lid {
+                new_obs.push(BeatObservationMask {
+                    epoch_id: l.clone(),
+                    ..obs
+                });
+            }
+        } else if t_obs >= s_hi
+            && let Some(r) = rid
+        {
+            new_obs.push(BeatObservationMask {
+                epoch_id: r.clone(),
+                ..obs
+            });
+        }
+    }
+    out.observation_masks = new_obs;
+
+    let mut split_l2_span = |eid: &str,
+                             sid: &str,
+                             qs: Rational,
+                             qe: Rational|
+     -> Vec<(String, String, Rational, Rational)> {
+        let (_, _, lid, rid) = &epoch_splits[eid];
+        let (q_lo_ceil, q_hi_floor, prot_qr) = &split_q_info[eid];
+        let mut pieces: Vec<(String, Rational, Rational, Option<&'static str>)> = Vec::new();
+        if let Some(l) = lid {
+            let lo_q = qs;
+            let hi_q = qe.min(*q_lo_ceil);
+            if lo_q < hi_q {
+                pieces.push((l.clone(), lo_q, hi_q, None));
+            }
+        }
+        for &(pq0, pq1) in prot_qr {
+            let lo_q = qs.max(pq0);
+            let hi_q = qe.min(pq1);
+            if lo_q < hi_q {
+                pieces.push((eid.to_string(), lo_q, hi_q, Some("K")));
+            }
+        }
+        if let Some(r) = rid {
+            let lo_q = qs.max(*q_hi_floor);
+            let hi_q = qe;
+            if lo_q < hi_q {
+                pieces.push((r.clone(), lo_q, hi_q, Some("R")));
+            }
+        }
+
+        let total_pieces = pieces.len();
+        let mut by_target: HashMap<String, Vec<SpanPiece>> = HashMap::new();
+        let mut order: Vec<String> = Vec::new();
+        for (teid, lo_q, hi_q, suf) in pieces {
+            if !by_target.contains_key(&teid) {
+                order.push(teid.clone());
+            }
+            by_target.entry(teid).or_default().push((lo_q, hi_q, suf));
+        }
+
+        let mut result = Vec::new();
+        let mut first_used = false;
+        for teid in order {
+            let mut segs_t = by_target.remove(&teid).unwrap_or_default();
+            segs_t.sort_by_key(|a| a.0);
+            let mut merged = vec![segs_t[0]];
+            for &(a, b, suf) in &segs_t[1..] {
+                let last = merged.last_mut().expect("non-empty");
+                if a <= last.1 {
+                    last.1 = last.1.max(b);
+                } else {
+                    merged.push((a, b, suf));
+                }
+            }
+            for (a, b, suf) in merged {
+                let new_id = if !first_used && (suf.is_none() || total_pieces == 1) {
+                    first_used = true;
+                    sid.to_string()
+                } else {
+                    alloc_id(sid, suf.unwrap_or("S"), &mut used_l2_ids)
+                };
+                result.push((new_id, teid.clone(), a, b));
+            }
+        }
+        result
+    };
+
+    let mut new_tfs = Vec::new();
+    for tf in out.base_l2.time_fields.drain(..) {
+        if !epoch_splits.contains_key(&tf.epoch_id) {
+            new_tfs.push(tf);
+        } else {
+            for (nid, teid, a, b) in split_l2_span(&tf.epoch_id, &tf.id, tf.q_start, tf.q_end) {
+                new_tfs.push(TimeFieldSpan {
+                    id: nid,
+                    epoch_id: teid,
+                    q_start: a,
+                    q_end: b,
+                    q_origin: tf.q_origin,
+                    divisions: tf.divisions.clone(),
+                    swing: tf.swing,
+                    span_tuplets: tf.span_tuplets.clone(),
+                });
+            }
+        }
+    }
+    out.base_l2.time_fields = new_tfs;
+
+    let mut new_insts = Vec::new();
+    for inst in out.base_l2.instances.drain(..) {
+        if !epoch_splits.contains_key(&inst.epoch_id) {
+            new_insts.push(inst);
+        } else {
+            for (nid, teid, a, b) in
+                split_l2_span(&inst.epoch_id, &inst.id, inst.q_start, inst.q_end)
+            {
+                new_insts.push(MotifInstance {
+                    id: nid,
+                    epoch_id: teid,
+                    motif_id: inst.motif_id.clone(),
+                    q_start: a,
+                    q_end: b,
+                    layer: inst.layer,
+                    q_origin: inst.q_origin,
+                });
+            }
+        }
+    }
+    out.base_l2.instances = new_insts;
+
+    let mut new_sparse = Vec::new();
+    for mut sev in out.base_l2.sparse_events.drain(..) {
+        let Some((el, segs, lid, rid)) = epoch_splits.get(&sev.epoch_id) else {
+            sev.resolves_epoch_id =
+                remap_target_epoch(sev.resolves_epoch_id.as_deref(), sev.resolves_beat_q);
+            new_sparse.push(sev);
+            continue;
+        };
+        let sw = active_swing(&orig_sw_by_ep, &sev.epoch_id, sev.q);
+        let q_f = sev.q.to_frac128();
+        let qf = Frac128::from_int(q_f.floor_i64());
+        let qw = if !sev.q.is_integer() && sw.is_some() {
+            qf + swing_warp_frac(q_f - qf, sw.as_ref())
+        } else {
+            q_f
+        };
+        let qr = (qw - el.gauge.phase_offset.to_frac128()) / el.gauge.scale.to_frac128();
+        let Some(t_sev) = eval_epoch_segs_us(segs, qr) else {
+            continue;
+        };
+        let remapped_res = remap_target_epoch(
+            Some(sev.resolves_epoch_id.as_deref().unwrap_or(&sev.epoch_id)),
+            sev.resolves_beat_q,
+        );
+        if t_sev < s_lo {
+            if let Some(l) = lid {
+                sev.epoch_id = l.clone();
+                sev.resolves_epoch_id = remapped_res.filter(|re| re != l);
+                new_sparse.push(sev);
+            }
+        } else if t_sev >= s_hi {
+            if let Some(r) = rid {
+                sev.epoch_id = r.clone();
+                sev.resolves_epoch_id = remapped_res.filter(|re| re != r);
+                new_sparse.push(sev);
+            }
+        } else if beats_prot_by_ep
+            .get(&sev.epoch_id)
+            .is_some_and(|pws| pws.iter().any(|pw| pw.contains(t_sev)))
+        {
+            let cur_e = sev.epoch_id.clone();
+            sev.resolves_epoch_id = remapped_res.filter(|re| re != &cur_e);
+            new_sparse.push(sev);
+        }
+    }
+    out.base_l2.sparse_events = new_sparse;
+
+    if let Some(pl2) = patch.l2 {
+        out.base_l2.motifs.extend(pl2.motifs);
+        out.base_l2.time_fields.extend(pl2.time_fields);
+        out.base_l2.instances.extend(pl2.instances);
+        out.base_l2.sparse_events.extend(pl2.sparse_events);
+    }
+    out
+}
+
+/// R04 composable helper: materializes currently winning `KeepOverlay` slices on `sub_range_us`
+/// into `Base` (`base_timeline`, `observation_masks`, `base_l2`) so a subsequent `reopen_keep`
+/// starts editing from the verified state even if `Base` had previously diverged underneath `Keep`.
+pub fn seed_base_from_keep(
+    doc: &RhythmGrammarV2,
+    sub_range_us: (i64, i64),
+    layers: &[KeepLayer],
+) -> RhythmGrammarV2 {
+    let win = TimeWindow::new(sub_range_us.0, sub_range_us.1);
+    if win.is_empty() || doc.overlays.is_empty() {
+        return doc.clone();
+    }
+    let mut out = doc.clone();
+    let has_beats = layers.contains(&KeepLayer::Beats);
+    let has_micro = layers.contains(&KeepLayer::Micro);
+
+    if has_beats {
+        let beats_wins_by_ov: Vec<Vec<TimeWindow>> = (0..out.overlays.len())
+            .map(|i| {
+                winning_windows(&out.overlays, i, KeepLayer::Beats)
+                    .into_iter()
+                    .filter_map(|w| {
+                        let lo = w.start_us.max(win.start_us);
+                        let hi = w.end_us.min(win.end_us);
+                        if lo <= hi {
+                            Some(TimeWindow::new(lo, hi))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let mut used_ids: HashSet<String> = out
+            .base_timeline
+            .iter()
+            .map(|el| el.id().to_string())
+            .collect();
+        for ov in &out.overlays {
+            used_ids.insert(ov.id.clone());
+        }
+
+        for (ov_idx, wins) in beats_wins_by_ov.iter().enumerate() {
+            let Some(fb) = out.overlays[ov_idx].frozen_beats.clone() else {
+                continue;
+            };
+            for &w in wins {
+                let s_lo = w.start_us.max(0);
+                let s_hi = (w.end_us + 1).min(out.duration_us);
+                if s_lo >= s_hi {
+                    continue;
+                }
+                let mut patch_tl: Vec<TimelineElement> = Vec::new();
+                let mut seeded_masks: Vec<BeatObservationMask> = Vec::new();
+                let mut seeded_ep_map: HashMap<String, (String, Rational, Rational)> =
+                    HashMap::new();
+
+                let brks = merge_ranges(&intersect_windows_half_open(&fb.breaks, &[w]));
+                for &(b_lo, b_hi) in &brks {
+                    let lo_c = b_lo.max(s_lo);
+                    let hi_c = b_hi.min(s_hi);
+                    if lo_c < hi_c {
+                        let bid = alloc_id("brk_seed", "K", &mut used_ids);
+                        patch_tl.push(TimelineElement::BreakSpan(BreakSpan {
+                            id: bid,
+                            range_us: (lo_c, hi_c),
+                        }));
+                    }
+                }
+
+                for b in &fb.beats {
+                    if b.is_standalone && w.contains(b.at_us) {
+                        let sid = if used_ids.insert(b.epoch_id.clone()) {
+                            b.epoch_id.clone()
+                        } else {
+                            alloc_id(&b.epoch_id, "S", &mut used_ids)
+                        };
+                        patch_tl.push(TimelineElement::StandaloneBeat(StandaloneBeat {
+                            id: sid,
+                            at_us: b.at_us,
+                            hold_us: b.hold_us,
+                            downbeat: b.downbeat,
+                        }));
+                    }
+                }
+
+                let non_break_spans = subtract_windows_half_open(
+                    &[(s_lo, s_hi)],
+                    &brks
+                        .iter()
+                        .map(|&(a, b)| TimeWindow::new(a, b - 1))
+                        .collect::<Vec<_>>(),
+                );
+                for (nb_lo, nb_hi) in non_break_spans {
+                    let mut segs: Vec<FrozenCurveSegment> = fb
+                        .curves
+                        .iter()
+                        .filter(|s| s.clip_range_us.1 >= nb_lo && s.clip_range_us.0 < nb_hi)
+                        .cloned()
+                        .collect();
+                    if segs.is_empty() {
+                        continue;
+                    }
+                    segs.sort_by(|a, b| {
+                        a.clip_range_us
+                            .0
+                            .cmp(&b.clip_range_us.0)
+                            .then_with(|| a.q_ref0.cmp(&b.q_ref0))
+                    });
+                    let orig_eid = segs[0].epoch_id.clone();
+                    let new_eid = if used_ids.insert(orig_eid.clone()) {
+                        orig_eid.clone()
+                    } else {
+                        alloc_id(&orig_eid, "seed", &mut used_ids)
+                    };
+
+                    let ep_segs_owned: Vec<FrozenCurveSegment> = segs
+                        .iter()
+                        .filter(|s| s.epoch_id == orig_eid)
+                        .cloned()
+                        .collect();
+                    let q_nb_lo =
+                        time_to_q_bounds_on_segs(&ep_segs_owned[0].gauge, &ep_segs_owned, nb_lo).0;
+                    let q_nb_hi =
+                        time_to_q_bounds_on_segs(&ep_segs_owned[0].gauge, &ep_segs_owned, nb_hi).1;
+                    if new_eid != orig_eid {
+                        seeded_ep_map.insert(orig_eid.clone(), (new_eid.clone(), q_nb_lo, q_nb_hi));
+                    }
+
+                    let mut kfs: Vec<BeatKeyframe> = Vec::with_capacity(ep_segs_owned.len() + 1);
+                    let db_by_q: HashMap<i64, Option<bool>> = fb
+                        .beats
+                        .iter()
+                        .filter(|b| b.epoch_id == orig_eid && w.contains(b.at_us))
+                        .map(|b| (b.q, b.downbeat))
+                        .collect();
+                    for (si, seg) in ep_segs_owned.iter().enumerate() {
+                        if si == 0 {
+                            let q_act = (seg.q_ref0.to_frac128() * seg.gauge.scale.to_frac128()
+                                + seg.gauge.phase_offset.to_frac128())
+                            .floor_i64();
+                            kfs.push(BeatKeyframe {
+                                q_ref: seg.q_ref0,
+                                at_us: seg.at_us0,
+                                hold_us: seg.hold_us0,
+                                interp_to_next: seg.interp,
+                                downbeat: db_by_q.get(&q_act).copied().flatten(),
+                            });
+                        }
+                        let next_interp = ep_segs_owned
+                            .get(si + 1)
+                            .map_or(InterpMode::Linear, |ns| ns.interp);
+                        let next_hold = ep_segs_owned.get(si + 1).map_or(0, |ns| ns.hold_us0);
+                        kfs.push(BeatKeyframe {
+                            q_ref: seg.q_ref1,
+                            at_us: seg.at_us1,
+                            hold_us: next_hold,
+                            interp_to_next: next_interp,
+                            downbeat: None,
+                        });
+                    }
+                    patch_tl.push(TimelineElement::PulseEpoch(PulseEpoch {
+                        id: new_eid.clone(),
+                        range_us: (nb_lo, nb_hi),
+                        keyframes: kfs,
+                        gauge: ep_segs_owned[0].gauge.clone(),
+                        end_inclusive: nb_hi == out.duration_us
+                            && ep_segs_owned.last().is_some_and(|s| s.end_inclusive),
+                        regime: Regime::Auto,
+                        junction_from_prev: if nb_lo == 0 {
+                            Junction::SongStart
+                        } else {
+                            Junction::Continuous
+                        },
+                    }));
+
+                    for b in &fb.beats {
+                        if !b.is_standalone
+                            && b.epoch_id == orig_eid
+                            && b.at_us >= nb_lo
+                            && b.at_us <= nb_hi
+                            && ((b.p_anchored - 1.0).abs() > 1e-9
+                                || b.dominant_channel != "transient_sharp")
+                        {
+                            seeded_masks.push(BeatObservationMask {
+                                epoch_id: new_eid.clone(),
+                                q: b.q,
+                                p_anchored: b.p_anchored,
+                                dominant_channel: b.dominant_channel.clone(),
+                            });
+                        }
+                    }
+                }
+
+                out = splice_c5_patch_unchecked(
+                    &out,
+                    (s_lo, s_hi),
+                    C5Patch {
+                        timeline: patch_tl,
+                        l2: None,
+                    },
+                );
+                out.observation_masks.extend(seeded_masks);
+
+                if !seeded_ep_map.is_empty() {
+                    for tf in &mut out.base_l2.time_fields {
+                        if let Some((ne, qlo, qhi)) = seeded_ep_map.get(&tf.epoch_id)
+                            && tf.q_start >= *qlo
+                            && tf.q_end <= *qhi
+                        {
+                            tf.epoch_id = ne.clone();
+                        }
+                    }
+                    for inst in &mut out.base_l2.instances {
+                        if let Some((ne, qlo, qhi)) = seeded_ep_map.get(&inst.epoch_id)
+                            && inst.q_start >= *qlo
+                            && inst.q_end <= *qhi
+                        {
+                            inst.epoch_id = ne.clone();
+                        }
+                    }
+                    for sev in &mut out.base_l2.sparse_events {
+                        if let Some((ne, qlo, qhi)) = seeded_ep_map.get(&sev.epoch_id)
+                            && sev.q >= *qlo
+                            && sev.q <= *qhi
+                        {
+                            sev.epoch_id = ne.clone();
+                        }
+                    }
+                    for ov in &mut out.overlays {
+                        if let Some(ref mut fm) = ov.frozen_micro {
+                            for e in &mut fm.events {
+                                if w.contains(e.at_us)
+                                    && let Some((ne, _, _)) = seeded_ep_map.get(&e.epoch_id)
+                                {
+                                    e.epoch_id = ne.clone();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if has_micro {
+        let ep_ids_in_base: HashSet<String> = out
+            .base_timeline
+            .iter()
+            .filter_map(|el| match el {
+                TimelineElement::PulseEpoch(ep) => Some(ep.id.clone()),
+                _ => None,
+            })
+            .collect();
+        let mut used_sp_ids: HashSet<String> = out
+            .base_l2
+            .sparse_events
+            .iter()
+            .map(|s| s.id.clone())
+            .collect();
+
+        let mut win_micro_events = Vec::new();
+        for (idx, ov) in out.overlays.iter().enumerate() {
+            if let Some(ref fm) = ov.frozen_micro {
+                for e in &fm.events {
+                    if win.contains(e.at_us)
+                        && owner_index(&out.overlays, KeepLayer::Micro, e.at_us) == Some(idx)
+                        && ep_ids_in_base.contains(&e.epoch_id)
+                        && e.kind == "rhythm"
+                    {
+                        win_micro_events.push(e.clone());
+                    }
+                }
+            }
+        }
+        for e in win_micro_events {
+            let sid = alloc_id("sp_seed", "M", &mut used_sp_ids);
+            out.base_l2.sparse_events.push(SparseRhythmEvent {
+                id: sid,
+                epoch_id: e.epoch_id,
+                q: e.q,
+                layer: e.layer,
+                salience: e.salience,
+                articulation: e.articulation,
+                resolves_beat_q: e.resolves_beat_q,
+                resolves_epoch_id: e.resolves_epoch_id,
+                weight: Some(e.weight),
+                offset_us: 0,
+            });
+        }
+    }
+
+    out
+}
+
+/// `P8` exact global time translation `T_delta` across Base, PCHIP, Overlays, PointLocks, and AltReadings.
+pub fn shift_ir(doc: &RhythmGrammarV2, delta_us: i64) -> RhythmGrammarV2 {
+    let mut out = doc.clone();
+    let sr = out.sample_rate_hz;
+    out.duration_us += delta_us;
+
+    for el in &mut out.base_timeline {
+        match el {
+            TimelineElement::StandaloneBeat(sb) => sb.at_us += delta_us,
+            TimelineElement::BreakSpan(brk) => {
+                brk.range_us = (brk.range_us.0 + delta_us, brk.range_us.1 + delta_us);
+            }
+            TimelineElement::PulseEpoch(ep) => {
+                ep.range_us = (ep.range_us.0 + delta_us, ep.range_us.1 + delta_us);
+                for kf in &mut ep.keyframes {
+                    kf.at_us = kf.at_us.shifted(delta_us);
+                }
+            }
+        }
+    }
+
+    for ov in &mut out.overlays {
+        ov.range_us = (ov.range_us.0 + delta_us, ov.range_us.1 + delta_us);
+        if let Some(ref mut fb) = ov.frozen_beats {
+            fb.windows = fb.windows.iter().map(|w| w.shifted(delta_us)).collect();
+            fb.beats = fb.beats.iter().map(|b| b.shifted(delta_us, sr)).collect();
+            fb.breaks = fb
+                .breaks
+                .iter()
+                .map(|&(a, b)| (a + delta_us, b + delta_us))
+                .collect();
+            fb.curves = fb.curves.iter().map(|c| c.shifted(delta_us)).collect();
+        }
+        if let Some(ref mut fm) = ov.frozen_micro {
+            fm.windows = fm.windows.iter().map(|w| w.shifted(delta_us)).collect();
+            fm.events = fm.events.iter().map(|e| e.shifted(delta_us, sr)).collect();
+            fm.badges = fm.badges.iter().map(|b| b.shifted(delta_us)).collect();
+        }
+    }
+
+    out.point_locks = PointLocks {
+        free_pins: out
+            .point_locks
+            .free_pins
+            .iter()
+            .map(|p| FreePinLock {
+                beat_id: p.beat_id.clone(),
+                at_us: p.at_us + delta_us,
+            })
+            .collect(),
+        cue_snaps: out
+            .point_locks
+            .cue_snaps
+            .iter()
+            .map(|c| CueSnapLock {
+                beat_id: c.beat_id.clone(),
+                at_us: c.at_us + delta_us,
+                role: c.role.clone(),
+            })
+            .collect(),
+        unbeats: out
+            .point_locks
+            .unbeats
+            .iter()
+            .map(|u| UnbeatLock {
+                unbeat_id: u.unbeat_id.clone(),
+                at_us: u.at_us + delta_us,
+                hard_radius_us: u.hard_radius_us,
+            })
+            .collect(),
+        clamped_boundaries_us: out
+            .point_locks
+            .clamped_boundaries_us
+            .iter()
+            .map(|&t| t + delta_us)
+            .collect(),
+    };
+
+    out.alt_readings = out
+        .alt_readings
+        .iter()
+        .map(|a| AltReadingSummary {
+            label: a.label.clone(),
+            scope_us: (a.scope_us.0 + delta_us, a.scope_us.1 + delta_us),
+            energy_delta: a.energy_delta,
+            signature_key: a.signature_key.clone(),
+        })
+        .collect();
+
+    out
+}

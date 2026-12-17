@@ -1,0 +1,23 @@
+[package]
+name = "ensomi-rhythm-ir-py"
+description = "PyO3 Python extension binding for ensomi-rhythm-ir (rhythm-grammar-ir.v2)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "ensomi_rhythm_ir"
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[features]
+default = ["extension-module"]
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+rhythm-ir-core = { package = "ensomi-rhythm-ir", path = "../rhythm-ir" }
+pyo3 = { version = "0.24", features = ["abi3-py310"] }
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }

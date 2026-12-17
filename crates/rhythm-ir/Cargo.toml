@@ -1,0 +1,19 @@
+[package]
+name = "ensomi-rhythm-ir"
+description = "Deterministic non-destructive Keep-overlay kernel and expressive L2 grammar for rhythm-grammar-ir.v2"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "rhythm-ir-cli"
+path = "src/bin/rhythm_ir_cli.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
+
+[dev-dependencies]
+proptest = "1"
