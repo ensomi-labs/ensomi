@@ -3,7 +3,7 @@
 
 //! Lossless `rhythm-grammar-ir.v1 -> rhythm-grammar-ir.v2` converter (`migrate_v1_to_v2`).
 
-use crate::rational::{DEFAULT_SR, ExactUs, Frac128, Rational};
+use crate::rational::{DEFAULT_SR, ExactUs, Frac128, MAX_Q_DEN, Rational};
 use crate::types::{
     Articulation, BaseL2, BeatKeyframe, BeatObservationMask, BreakSpan, EpochGauge, IR_V2_VERSION,
     InterpMode, Junction, MeterSpec, MotifDef, MotifEvent, MotifInstance, PointLocks, PulseEpoch,
@@ -14,9 +14,18 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 
 fn parse_i64(v: &Value, ctx: &str) -> Result<i64, String> {
-    v.as_i64()
-        .or_else(|| v.as_f64().map(|f| f as i64))
-        .ok_or_else(|| format!("Expected integer at {ctx}, got {v}"))
+    if let Some(n) = v.as_i64() {
+        return Ok(n);
+    }
+    if let Some(f) = v.as_f64()
+        && f.is_finite()
+        && f.fract() == 0.0
+        && f >= (i64::MIN as f64)
+        && f < (i64::MAX as f64)
+    {
+        return Ok(f as i64);
+    }
+    Err(format!("Expected integer at {ctx}, got {v}"))
 }
 
 fn parse_q_frac(v: &Value, ctx: &str) -> Result<Rational, String> {
@@ -149,6 +158,12 @@ pub fn migrate_v1_value_to_v2(v1: &Value, factor_motifs: bool) -> Result<RhythmG
                     .get("rangeUs")
                     .and_then(Value::as_array)
                     .ok_or_else(|| format!("Missing break_span '{id}'.rangeUs"))?;
+                if rng.len() != 2 {
+                    return Err(format!(
+                        "break_span '{id}'.rangeUs must have length 2, got {}",
+                        rng.len()
+                    ));
+                }
                 let lo = parse_i64(&rng[0], "rangeUs[0]")?;
                 let hi = parse_i64(&rng[1], "rangeUs[1]")?;
                 base_tl.push(TimelineElement::BreakSpan(BreakSpan {
@@ -188,6 +203,9 @@ pub fn migrate_v1_value_to_v2(v1: &Value, factor_motifs: bool) -> Result<RhythmG
                     .transpose()?
                     .unwrap_or(1);
                 let scale = Rational::new(s_num, s_den)?;
+                if scale.num() <= 0 {
+                    return Err(format!("pulse_epoch '{id}' scale must be > 0, got {scale}"));
+                }
                 let phi = match gr.and_then(|g| g.get("phaseOffset")) {
                     Some(pv) if !pv.is_null() => parse_q_frac(pv, "phaseOffset")?,
                     _ => Rational::ZERO,
@@ -222,6 +240,12 @@ pub fn migrate_v1_value_to_v2(v1: &Value, factor_motifs: bool) -> Result<RhythmG
                     .get("rangeUs")
                     .and_then(Value::as_array)
                     .ok_or_else(|| format!("Missing pulse_epoch '{id}'.rangeUs"))?;
+                if rng.len() != 2 {
+                    return Err(format!(
+                        "pulse_epoch '{id}'.rangeUs must have length 2, got {}",
+                        rng.len()
+                    ));
+                }
                 let r_lo = parse_i64(&rng[0], "rangeUs[0]")?;
                 let r_hi = parse_i64(&rng[1], "rangeUs[1]")?;
 
@@ -294,8 +318,12 @@ pub fn migrate_v1_value_to_v2(v1: &Value, factor_motifs: bool) -> Result<RhythmG
                         && kfs[last_idx].hold_us == 0
                     {
                         let anc0 = kfs[0].at_us.to_frac128() + Frac128::from_int(kfs[0].hold_us);
-                        let pr = (kfs[last_idx].at_us.to_frac128() - anc0)
-                            / (kfs[last_idx].q_ref.to_frac128() - kfs[0].q_ref.to_frac128());
+                        let dt_k = kfs[last_idx].at_us.to_frac128() - anc0;
+                        let dq_k = kfs[last_idx].q_ref.to_frac128() - kfs[0].q_ref.to_frac128();
+                        if dt_k <= Frac128::ZERO || dq_k <= Frac128::ZERO {
+                            return Err(format!("pulse_epoch '{id}' has non-monotone keyframes"));
+                        }
+                        let pr = dt_k / dq_k;
                         let dqa_est = (((Frac128::from_int(r_hi) - ta) * s_f / pr).to_f64().ceil()
                             as i64)
                             .max(1);
@@ -320,7 +348,13 @@ pub fn migrate_v1_value_to_v2(v1: &Value, factor_motifs: bool) -> Result<RhythmG
                     } else {
                         let pt = match el.get("tailBeatSpanUs") {
                             Some(tv) if !tv.is_null() => {
-                                Frac128::from_int(parse_i64(tv, "tailBeatSpanUs")?)
+                                let tbs = parse_i64(tv, "tailBeatSpanUs")?;
+                                if tbs < 1 {
+                                    return Err(format!(
+                                        "pulse_epoch '{id}'.tailBeatSpanUs must be >= 1, got {tbs}"
+                                    ));
+                                }
+                                Frac128::from_int(tbs)
                             }
                             _ => Frac128::from_int(500_000),
                         };
@@ -534,10 +568,25 @@ pub fn migrate_v1_value_to_v2(v1: &Value, factor_motifs: bool) -> Result<RhythmG
                     .ok_or_else(|| "Missing grouping.baseDivision".to_string())?,
                 "baseDivision",
             )?;
+            if !(1..=i64::from(MAX_Q_DEN)).contains(&bd) {
+                return Err(format!(
+                    "Invalid l2MicroSpan '{ms_id}' grouping.baseDivision={bd}"
+                ));
+            }
             let steps: Vec<i64> = steps_arr
                 .iter()
                 .map(|x| parse_i64(x, "step"))
                 .collect::<Result<_, _>>()?;
+            if steps.iter().any(|&st| st < 1) {
+                return Err(format!(
+                    "Invalid l2MicroSpan '{ms_id}' grouping.steps {steps:?}: all steps must be >= 1"
+                ));
+            }
+            if qe <= qs {
+                return Err(format!(
+                    "Invalid l2MicroSpan '{ms_id}': qStart ({qs}) must be < qEnd ({qe})"
+                ));
+            }
             let mask = g.get("activeStepMask").and_then(Value::as_array);
             let roles = g.get("stepRoles").and_then(Value::as_array);
             let wts = g.get("stepWeights").and_then(Value::as_array);
@@ -607,8 +656,15 @@ pub fn migrate_v1_value_to_v2(v1: &Value, factor_motifs: bool) -> Result<RhythmG
                         });
                     }
                 }
-                cc += steps[si % steps.len()];
+                cc = cc.checked_add(steps[si % steps.len()]).ok_or_else(|| {
+                    format!("l2MicroSpan '{ms_id}' grouping step accumulator overflow")
+                })?;
                 si += 1;
+                if si > 250_000 {
+                    return Err(format!(
+                        "l2MicroSpan '{ms_id}' grouping exceeds 250000 step limit"
+                    ));
+                }
             }
 
             let len_q = Rational::from_frac_bounded(qe_f - qs_f)?;

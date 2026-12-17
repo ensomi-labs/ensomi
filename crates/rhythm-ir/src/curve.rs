@@ -11,7 +11,11 @@ use crate::types::{
 use std::collections::HashMap;
 
 fn edge_pchip_slope(h0: f64, h1: f64, d0: f64, d1: f64) -> f64 {
-    let d = ((2.0 * h0 + h1) * d0 - h0 * d1) / (h0 + h1);
+    let denom = h0 + h1;
+    if denom == 0.0 {
+        return 0.0;
+    }
+    let d = ((2.0 * h0 + h1) * d0 - h0 * d1) / denom;
     if d * d0 <= 0.0 {
         0.0
     } else if d.abs() > (3.0 * d0).abs() {
@@ -28,6 +32,9 @@ pub fn pchip_slopes(xs: &[f64], ys: &[f64]) -> Vec<f64> {
         return vec![0.0; n];
     }
     let h: Vec<f64> = (0..n - 1).map(|i| xs[i + 1] - xs[i]).collect();
+    if h.iter().any(|&hi| hi <= 0.0 || !hi.is_finite()) {
+        return vec![0.0; n];
+    }
     let delta: Vec<f64> = (0..n - 1).map(|i| (ys[i + 1] - ys[i]) / h[i]).collect();
     if n == 2 {
         return vec![delta[0], delta[0]];
@@ -115,7 +122,7 @@ pub fn compute_epoch_segments(ep: &PulseEpoch) -> Vec<FrozenCurveSegment> {
                 - (ka.at_us.to_frac128() + Frac128::from_int(ka.hold_us)))
             .to_f64();
             let dq = (kb.q_ref.to_frac128() - ka.q_ref.to_frac128()).to_f64();
-            let sec = dy / dq;
+            let sec = if dq > 0.0 { dy / dq } else { 0.0 };
             let mut m0 = slopes[pos].max(0.0).min(3.0 * sec);
             let mut m1 = slopes[pos + 1].max(0.0).min(3.0 * sec);
             if m0 == 0.0 {
@@ -154,10 +161,10 @@ pub fn compute_epoch_segments(ep: &PulseEpoch) -> Vec<FrozenCurveSegment> {
 pub fn eval_segment_us(seg: &FrozenCurveSegment, q_ref: Frac128) -> i64 {
     let q0 = seg.q_ref0.to_frac128();
     let q1 = seg.q_ref1.to_frac128();
-    if q_ref == q0 {
+    if q_ref <= q0 || q1 <= q0 {
         return seg.at_us0.floor_half_up();
     }
-    if q_ref == q1 {
+    if q_ref >= q1 {
         return seg.at_us1.floor_half_up();
     }
     let anc = seg.at_us0.to_frac128() + Frac128::from_int(seg.hold_us0);
@@ -265,7 +272,7 @@ pub fn time_to_q_bounds_on_segs(
     segs: &[FrozenCurveSegment],
     t_target: i64,
 ) -> (Rational, Rational) {
-    if segs.is_empty() {
+    if segs.is_empty() || gauge.scale.num() <= 0 {
         return (Rational::ZERO, Rational::ZERO);
     }
     let s_g = gauge.scale.to_frac128();
@@ -299,11 +306,12 @@ pub fn time_to_q_bounds_on_segs(
             }
             if seg.interp == InterpMode::Linear {
                 let anc = seg.at_us0.to_frac128() + Frac128::from_int(seg.hold_us0);
-                let qr = if t_target <= anc.floor_half_up() {
+                let dt_seg = seg.at_us1.to_frac128() - anc;
+                let qr = if t_target <= anc.floor_half_up() || dt_seg <= Frac128::ZERO {
                     seg.q_ref0.to_frac128()
                 } else {
                     seg.q_ref0.to_frac128()
-                        + (Frac128::from_int(t_target) - anc) / (seg.at_us1.to_frac128() - anc)
+                        + (Frac128::from_int(t_target) - anc) / dt_seg
                             * (seg.q_ref1.to_frac128() - seg.q_ref0.to_frac128())
                 };
                 let q_ex_f = qr * s_g + phi;
@@ -318,16 +326,63 @@ pub fn time_to_q_bounds_on_segs(
             let hi_i = q_max_f.ceil_i64().min(q_hi_s.ceil_i64());
             let mut qf = q_lo_s;
             let mut qc = q_hi_s;
-            for qi in lo_i..=hi_i {
-                let q_cand = Rational::from_int(qi);
-                if q_min <= q_cand && q_cand <= q_max {
-                    let qr = (q_cand.to_frac128() - phi) / s_g;
-                    if let Some(tc) = eval_epoch_segs_us(segs, qr) {
-                        if tc <= t_target && q_cand >= qf {
-                            qf = q_cand;
+            let int_lo = lo_i.max(q_min.ceil_i64()).max(q_lo_s.ceil_i64());
+            let int_hi = hi_i.min(q_max.floor_i64()).min(q_hi_s.floor_i64());
+            if int_lo <= int_hi {
+                if int_hi.saturating_sub(int_lo) <= 512 {
+                    for qi in int_lo..=int_hi {
+                        let q_cand = Rational::from_int(qi);
+                        let qr = (q_cand.to_frac128() - phi) / s_g;
+                        if let Some(tc) = eval_epoch_segs_us(segs, qr) {
+                            if tc <= t_target && q_cand >= qf {
+                                qf = q_cand;
+                            }
+                            if tc >= t_target && q_cand <= qc {
+                                qc = q_cand;
+                            }
                         }
-                        if tc >= t_target && q_cand <= qc {
-                            qc = q_cand;
+                    }
+                } else {
+                    let (mut l, mut r) = (int_lo, int_hi);
+                    while l <= r {
+                        let mid = l + (r - l) / 2;
+                        let qr = (Frac128::from_int(mid) - phi) / s_g;
+                        if let Some(tc) = eval_epoch_segs_us(segs, qr) {
+                            if tc <= t_target {
+                                qf = Rational::from_int(mid).max(qf);
+                                let Some(nl) = mid.checked_add(1) else {
+                                    break;
+                                };
+                                l = nl;
+                            } else {
+                                let Some(nr) = mid.checked_sub(1) else {
+                                    break;
+                                };
+                                r = nr;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    let (mut l, mut r) = (int_lo, int_hi);
+                    while l <= r {
+                        let mid = l + (r - l) / 2;
+                        let qr = (Frac128::from_int(mid) - phi) / s_g;
+                        if let Some(tc) = eval_epoch_segs_us(segs, qr) {
+                            if tc >= t_target {
+                                qc = Rational::from_int(mid).min(qc);
+                                let Some(nr) = mid.checked_sub(1) else {
+                                    break;
+                                };
+                                r = nr;
+                            } else {
+                                let Some(nl) = mid.checked_add(1) else {
+                                    break;
+                                };
+                                l = nl;
+                            }
+                        } else {
+                            break;
                         }
                     }
                 }

@@ -23,6 +23,7 @@ pub const MAX_UNFOLDED_PERIOD_US: i64 = 2_000_000;
 pub const MIN_CROSS_KEEP_BEAT_SPACING_US: i64 = 50_000;
 pub const MAX_EVENT_OFFSET_US: i64 = 35_000;
 pub const CLICK_COINCIDENCE_US: i64 = 2_000;
+pub const MAX_L2_DIVISIONS: i64 = 96;
 
 fn default_version() -> String {
     IR_V2_VERSION.to_string()
@@ -624,18 +625,18 @@ impl TimeWindow {
         }
         let mut out = Vec::with_capacity(2);
         if self.start_us < sub.start_us {
-            out.push(Self::new(self.start_us, sub.start_us - 1));
+            out.push(Self::new(self.start_us, sub.start_us.saturating_sub(1)));
         }
         if sub.end_us < self.end_us {
-            out.push(Self::new(sub.end_us + 1, self.end_us));
+            out.push(Self::new(sub.end_us.saturating_add(1), self.end_us));
         }
         out
     }
 
     pub const fn shifted(self, d: i64) -> Self {
         Self {
-            start_us: self.start_us + d,
-            end_us: self.end_us + d,
+            start_us: self.start_us.saturating_add(d),
+            end_us: self.end_us.saturating_add(d),
         }
     }
 }
@@ -679,7 +680,10 @@ impl FrozenCurveSegment {
             interp: self.interp,
             m0: self.m0,
             m1: self.m1,
-            clip_range_us: (self.clip_range_us.0 + d, self.clip_range_us.1 + d),
+            clip_range_us: (
+                self.clip_range_us.0.saturating_add(d),
+                self.clip_range_us.1.saturating_add(d),
+            ),
             end_inclusive: self.end_inclusive,
         }
     }
@@ -710,7 +714,7 @@ pub struct RenderedBeat {
 
 impl RenderedBeat {
     pub fn shifted(&self, d: i64, sr: i64) -> Self {
-        let next_us = self.at_us + d;
+        let next_us = self.at_us.saturating_add(d);
         Self {
             epoch_id: self.epoch_id.clone(),
             q: self.q,
@@ -756,7 +760,7 @@ pub struct RenderedRhythmEvent {
 
 impl RenderedRhythmEvent {
     pub fn shifted(&self, d: i64, sr: i64) -> Self {
-        let next_us = self.at_us + d;
+        let next_us = self.at_us.saturating_add(d);
         Self {
             source_id: self.source_id.clone(),
             epoch_id: self.epoch_id.clone(),
@@ -801,7 +805,10 @@ pub struct L2Badge {
 impl L2Badge {
     pub fn shifted(&self, d: i64) -> Self {
         let mut out = self.clone();
-        out.range_us = (self.range_us.0 + d, self.range_us.1 + d);
+        out.range_us = (
+            self.range_us.0.saturating_add(d),
+            self.range_us.1.saturating_add(d),
+        );
         out
     }
 }

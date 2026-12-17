@@ -7,9 +7,9 @@
 
 use ensomi_rhythm_ir::{
     BeatKeyframe, C5Patch, ClickMode, EpochGauge, ExactUs, InterpMode, Junction, KeepLayer,
-    KeepStage, PulseEpoch, Rational, Regime, RhythmGrammarV2, TimelineElement,
-    apply_keep_unchecked, canonical_signature, lint_gt_l2, migrate_v1_to_v2,
-    project_audition_clicks, render, render_unchecked, reopen_keep, shift_ir,
+    KeepStage, PulseEpoch, Rational, Regime, RhythmGrammarV2, TimelineElement, apply_keep,
+    apply_keep_unchecked, canonical_signature, check_invariants, lint_gt_l2, migrate_v1_to_v2,
+    project_audition_clicks, render, render_unchecked, reopen_keep, shift_ir, splice_c5_patch,
     splice_c5_patch_unchecked, validate,
 };
 use serde::Serialize;
@@ -51,11 +51,17 @@ fn run_bench(input: &str, iters: usize) -> Result<String, String> {
         track_count: usize,
         in_memory_render_16_gts_ms: f64,
         in_memory_validate_16_gts_ms: f64,
+        in_memory_validate_and_render_16_gts_ms: f64,
         in_memory_shift_16_gts_ms: f64,
         in_memory_keep_reopen_c5_shift_16_gts_ms: f64,
+        in_memory_keep_inv_shift_render_3step_validated_16_gts_ms: f64,
+        in_memory_keep_reopen_c5_shift_5step_validated_16_gts_ms: f64,
         json_wire_render_16_gts_ms: f64,
         json_wire_validate_16_gts_ms: f64,
+        json_wire_validate_and_render_16_gts_ms: f64,
         json_wire_keep_reopen_c5_shift_16_gts_ms: f64,
+        json_wire_keep_inv_shift_render_3step_validated_16_gts_ms: f64,
+        json_wire_keep_reopen_c5_shift_5step_validated_16_gts_ms: f64,
     }
 
     let raw_jsons: Vec<String> =
@@ -145,6 +151,12 @@ fn run_bench(input: &str, iters: usize) -> Result<String, String> {
         }
     });
 
+    let in_memory_validate_and_render_16_gts_ms = measure_ms(warmup, iters, || {
+        for d in &docs {
+            black_box(render(black_box(d)).unwrap());
+        }
+    });
+
     let in_memory_shift_16_gts_ms = measure_ms(warmup, iters, || {
         for d in &docs {
             black_box(shift_ir(black_box(d), 17_321));
@@ -161,6 +173,32 @@ fn run_bench(input: &str, iters: usize) -> Result<String, String> {
         }
     });
 
+    let in_memory_keep_inv_shift_render_3step_validated_16_gts_ms =
+        measure_ms(warmup, iters, || {
+            for (d, (k_rng, _, _)) in docs.iter().zip(patches.iter()) {
+                let k = apply_keep(d, "kp_b", *k_rng, &layers, KeepStage::HumanAccepted).unwrap();
+                let inv = check_invariants(d, &k, None);
+                assert!(inv.ok);
+                let s = shift_ir(&k, 17_321);
+                black_box(render(&s).unwrap());
+            }
+        });
+
+    let in_memory_keep_reopen_c5_shift_5step_validated_16_gts_ms =
+        measure_ms(warmup, iters, || {
+            for (d, (k_rng, h_rng, patch)) in docs.iter().zip(patches.iter()) {
+                let k = apply_keep(d, "kp_b", *k_rng, &layers, KeepStage::HumanAccepted).unwrap();
+                let inv_k = check_invariants(d, &k, None);
+                assert!(inv_k.ok);
+                let r = reopen_keep(&k, (h_rng.0, h_rng.1 - 1), &layers);
+                let c = splice_c5_patch(&r, *h_rng, patch.clone()).unwrap();
+                let inv_c = check_invariants(&r, &c, None);
+                assert!(inv_c.ok);
+                let s = shift_ir(&c, 17_321);
+                black_box(render(&s).unwrap());
+            }
+        });
+
     let json_wire_render_16_gts_ms = measure_ms(warmup, iters, || {
         for s in &raw_jsons {
             let d: RhythmGrammarV2 = serde_json::from_str(black_box(s)).unwrap();
@@ -174,6 +212,14 @@ fn run_bench(input: &str, iters: usize) -> Result<String, String> {
             let d: RhythmGrammarV2 = serde_json::from_str(black_box(s)).unwrap();
             let errs = validate(&d);
             black_box(serde_json::to_string(&errs).unwrap());
+        }
+    });
+
+    let json_wire_validate_and_render_16_gts_ms = measure_ms(warmup, iters, || {
+        for s in &raw_jsons {
+            let d: RhythmGrammarV2 = serde_json::from_str(black_box(s)).unwrap();
+            let r = render(&d).unwrap();
+            black_box(serde_json::to_string(&r).unwrap());
         }
     });
 
@@ -192,16 +238,55 @@ fn run_bench(input: &str, iters: usize) -> Result<String, String> {
         }
     });
 
+    let json_wire_keep_inv_shift_render_3step_validated_16_gts_ms =
+        measure_ms(warmup, iters, || {
+            for (s, (k_rng, _, _)) in raw_jsons.iter().zip(patches.iter()) {
+                let d: RhythmGrammarV2 = serde_json::from_str(black_box(s)).unwrap();
+                let k = apply_keep(&d, "kp_b", *k_rng, &layers, KeepStage::HumanAccepted).unwrap();
+                let inv = check_invariants(&d, &k, None);
+                assert!(inv.ok);
+                let sh = shift_ir(&k, 17_321);
+                let rend = render(&sh).unwrap();
+                black_box(serde_json::to_string(&rend).unwrap());
+            }
+        });
+
+    let json_wire_keep_reopen_c5_shift_5step_validated_16_gts_ms =
+        measure_ms(warmup, iters, || {
+            for ((s, (k_rng, h_rng, _)), pj) in
+                raw_jsons.iter().zip(patches.iter()).zip(patch_jsons.iter())
+            {
+                let d: RhythmGrammarV2 = serde_json::from_str(black_box(s)).unwrap();
+                let k = apply_keep(&d, "kp_b", *k_rng, &layers, KeepStage::HumanAccepted).unwrap();
+                let inv_k = check_invariants(&d, &k, None);
+                assert!(inv_k.ok);
+                let r = reopen_keep(&k, (h_rng.0, h_rng.1 - 1), &layers);
+                let p: C5Patch = serde_json::from_str(pj).unwrap();
+                let c = splice_c5_patch(&r, *h_rng, p).unwrap();
+                let inv_c = check_invariants(&r, &c, None);
+                assert!(inv_c.ok);
+                let sh = shift_ir(&c, 17_321);
+                let rend = render(&sh).unwrap();
+                black_box(serde_json::to_string(&rend).unwrap());
+            }
+        });
+
     let report = NativeBenchReport {
         iterations: iters,
         track_count: docs.len(),
         in_memory_render_16_gts_ms,
         in_memory_validate_16_gts_ms,
+        in_memory_validate_and_render_16_gts_ms,
         in_memory_shift_16_gts_ms,
         in_memory_keep_reopen_c5_shift_16_gts_ms,
+        in_memory_keep_inv_shift_render_3step_validated_16_gts_ms,
+        in_memory_keep_reopen_c5_shift_5step_validated_16_gts_ms,
         json_wire_render_16_gts_ms,
         json_wire_validate_16_gts_ms,
+        json_wire_validate_and_render_16_gts_ms,
         json_wire_keep_reopen_c5_shift_16_gts_ms,
+        json_wire_keep_inv_shift_render_3step_validated_16_gts_ms,
+        json_wire_keep_reopen_c5_shift_5step_validated_16_gts_ms,
     };
     serde_json::to_string(&report).map_err(|e| e.to_string())
 }

@@ -3347,3 +3347,594 @@ fn test_r04_reopen_keep_non_destructive_and_seed_base_from_keep() {
             .collect::<Vec<_>>()
     );
 }
+
+// ===========================================================================
+// 5. Wave 7 Adversarial Audit Regression Tests (`W7-F01` through `W7-F05`)
+// ===========================================================================
+
+#[test]
+fn test_w7_f01_ap06b_left_flank_epoch_id_isolation_preserves_displaced_q_and_kept_l2_across_second_c5()
+ {
+    let mut motifs = BTreeMap::new();
+    motifs.insert(
+        "m_ant".into(),
+        MotifDef {
+            id: "m_ant".into(),
+            length_q: qi(4),
+            lead_in_q: Rational::ZERO,
+            events: vec![
+                MotifEvent {
+                    dq: qi(0),
+                    salience: Salience::Normal,
+                    articulation: Articulation::Rest,
+                    resolves_dq: None,
+                    weight: None,
+                    offset_us: 0,
+                },
+                me_hit(qi(2), Salience::Normal),
+                MotifEvent {
+                    dq: q(7, 2),
+                    salience: Salience::Accent,
+                    articulation: Articulation::Anticipate,
+                    resolves_dq: Some(qi(4)),
+                    weight: None,
+                    offset_us: 0,
+                },
+            ],
+        },
+    );
+    let mut doc = RhythmGrammarV2::new(10_000_000);
+    doc.base_timeline = vec![TimelineElement::PulseEpoch(PulseEpoch {
+        id: "ep_0".into(),
+        range_us: (0, 10_000_000),
+        keyframes: vec![
+            kf(qi(0), eu(0), InterpMode::Linear, Some(true)),
+            kf(qi(20), eu(10_000_000), InterpMode::Linear, None),
+        ],
+        gauge: gauge_4_4(),
+        end_inclusive: false,
+        regime: Regime::Auto,
+        junction_from_prev: Junction::SongStart,
+    })];
+    doc.base_l2 = BaseL2 {
+        time_fields: vec![],
+        motifs,
+        instances: vec![MotifInstance {
+            id: "mi_0".into(),
+            epoch_id: "ep_0".into(),
+            motif_id: "m_ant".into(),
+            q_start: qi(0),
+            q_end: qi(20),
+            layer: VoiceLayer::Pulse,
+            q_origin: qi(0),
+        }],
+        sparse_events: vec![],
+    };
+
+    let kept = apply_keep(
+        &doc,
+        "kp_mid",
+        (5_500_000, 8_000_000),
+        &[KeepLayer::Beats],
+        KeepStage::HumanAccepted,
+    )
+    .unwrap();
+    let r_pre = render(&kept).unwrap();
+    let b6m_pre = r_pre.beats.iter().find(|b| b.at_us == 6_000_000).unwrap();
+    assert_eq!(b6m_pre.displaced_by_q, Some(q(23, 2)));
+    let ev_kept_pre: Vec<i64> = r_pre
+        .rhythm_events
+        .iter()
+        .filter(|e| (5_500_000..=8_000_000).contains(&e.at_us))
+        .map(|e| e.at_us)
+        .collect();
+
+    let cut1 = splice_c5_patch(
+        &kept,
+        (3_000_000, 7_000_000),
+        C5Patch {
+            timeline: vec![TimelineElement::PulseEpoch(PulseEpoch {
+                id: "ep_c5_1".into(),
+                range_us: (3_000_000, 7_000_000),
+                keyframes: vec![
+                    kf(qi(0), eu(3_000_000), InterpMode::Linear, None),
+                    kf(qi(8), eu(7_000_000), InterpMode::Linear, None),
+                ],
+                gauge: EpochGauge::default(),
+                end_inclusive: false,
+                regime: Regime::Auto,
+                junction_from_prev: Junction::Continuous,
+            })],
+            l2: None,
+        },
+    )
+    .unwrap();
+    let r_cut1 = render(&cut1).unwrap();
+    let b6m_cut1 = r_cut1.beats.iter().find(|b| b.at_us == 6_000_000).unwrap();
+    assert_eq!(b6m_cut1.displaced_by_q, Some(q(23, 2)));
+
+    let cut2 = splice_c5_patch(
+        &cut1,
+        (0, 3_000_000),
+        C5Patch {
+            timeline: vec![TimelineElement::PulseEpoch(PulseEpoch {
+                id: "ep_c5_2".into(),
+                range_us: (0, 3_000_000),
+                keyframes: vec![
+                    kf(qi(0), eu(0), InterpMode::Linear, None),
+                    kf(qi(6), eu(3_000_000), InterpMode::Linear, None),
+                ],
+                gauge: EpochGauge::default(),
+                end_inclusive: false,
+                regime: Regime::Auto,
+                junction_from_prev: Junction::SongStart,
+            })],
+            l2: None,
+        },
+    )
+    .unwrap();
+    assert!(check_invariants(&kept, &cut2, Some(17_321)).ok);
+    let r_cut2 = render(&cut2).unwrap();
+    let ev_kept_cut2: Vec<i64> = r_cut2
+        .rhythm_events
+        .iter()
+        .filter(|e| (5_500_000..=8_000_000).contains(&e.at_us))
+        .map(|e| e.at_us)
+        .collect();
+    assert_eq!(ev_kept_cut2, ev_kept_pre);
+}
+
+#[test]
+fn test_w7_f02_ap09bc_seed_base_from_keep_multi_epoch_interior_downbeat_and_micro_offset() {
+    // 1. Multi-epoch Keep(beats) + interior keyframe downbeat preservation (AP09b)
+    let mut doc_2ep = RhythmGrammarV2::new(8_000_000);
+    doc_2ep.base_timeline = vec![
+        TimelineElement::PulseEpoch(PulseEpoch {
+            id: "ep_0".into(),
+            range_us: (0, 4_000_000),
+            keyframes: vec![
+                kf(qi(0), eu(0), InterpMode::Linear, Some(true)),
+                kf(qi(6), eu(3_000_000), InterpMode::Linear, Some(true)),
+                kf(qi(8), eu(4_000_000), InterpMode::Linear, None),
+            ],
+            gauge: EpochGauge::default(),
+            end_inclusive: false,
+            regime: Regime::Auto,
+            junction_from_prev: Junction::SongStart,
+        }),
+        TimelineElement::PulseEpoch(PulseEpoch {
+            id: "ep_1".into(),
+            range_us: (4_000_000, 8_000_000),
+            keyframes: vec![
+                kf(qi(0), eu(4_000_000), InterpMode::Linear, Some(true)),
+                kf(qi(8), eu(8_000_000), InterpMode::Linear, None),
+            ],
+            gauge: EpochGauge::default(),
+            end_inclusive: false,
+            regime: Regime::Auto,
+            junction_from_prev: Junction::Continuous,
+        }),
+    ];
+    let kept_2ep = apply_keep(
+        &doc_2ep,
+        "kp_bridge",
+        (2_000_000, 6_000_000),
+        &[KeepLayer::Beats],
+        KeepStage::HumanAccepted,
+    )
+    .unwrap();
+    let expected_beats: Vec<(i64, Option<bool>)> = render(&kept_2ep)
+        .unwrap()
+        .beats
+        .into_iter()
+        .filter(|b| (2_000_000..=6_000_000).contains(&b.at_us))
+        .map(|b| (b.at_us, b.downbeat))
+        .collect();
+    assert_eq!(expected_beats.len(), 9);
+
+    let c5_2ep = splice_c5_patch(
+        &kept_2ep,
+        (2_000_000, 6_000_000),
+        C5Patch {
+            timeline: vec![TimelineElement::BreakSpan(BreakSpan {
+                id: "brk_under".into(),
+                range_us: (2_000_000, 6_000_000),
+            })],
+            l2: None,
+        },
+    )
+    .unwrap();
+    let seeded_2ep = seed_base_from_keep(&c5_2ep, (2_000_000, 6_000_000), &[KeepLayer::Beats]);
+    let reopened_2ep = reopen_keep(&seeded_2ep, (2_000_000, 6_000_000), &[KeepLayer::Beats]);
+    let actual_beats: Vec<(i64, Option<bool>)> = render(&reopened_2ep)
+        .unwrap()
+        .beats
+        .into_iter()
+        .filter(|b| (2_000_000..=6_000_000).contains(&b.at_us))
+        .map(|b| (b.at_us, b.downbeat))
+        .collect();
+    assert_eq!(actual_beats, expected_beats);
+
+    // 2. Micro offsetUs preservation without ghost duplicate (AP09c), both with surviving BaseL2 and wiped BaseL2
+    let mut doc_off = RhythmGrammarV2::new(4_000_000);
+    doc_off.base_timeline = vec![TimelineElement::PulseEpoch(PulseEpoch {
+        id: "ep_0".into(),
+        range_us: (0, 4_000_000),
+        keyframes: vec![
+            kf(qi(0), eu(0), InterpMode::Linear, None),
+            kf(qi(8), eu(4_000_000), InterpMode::Linear, None),
+        ],
+        gauge: EpochGauge::default(),
+        end_inclusive: false,
+        regime: Regime::Auto,
+        junction_from_prev: Junction::SongStart,
+    })];
+    doc_off.base_l2.sparse_events.push(SparseRhythmEvent {
+        id: "sp_off".into(),
+        epoch_id: "ep_0".into(),
+        q: qi(2),
+        layer: VoiceLayer::Pulse,
+        salience: Salience::Normal,
+        articulation: Articulation::Hit,
+        resolves_beat_q: None,
+        resolves_epoch_id: None,
+        weight: None,
+        offset_us: 15_000,
+    });
+    let kept_off = apply_keep(
+        &doc_off,
+        "kp_off",
+        (500_000, 2_500_000),
+        &[KeepLayer::Beats, KeepLayer::Micro],
+        KeepStage::HumanAccepted,
+    )
+    .unwrap();
+    let c5_off = splice_c5_patch(
+        &kept_off,
+        (500_000, 2_500_000),
+        C5Patch {
+            timeline: vec![TimelineElement::PulseEpoch(PulseEpoch {
+                id: "ep_new".into(),
+                range_us: (500_000, 2_500_000),
+                keyframes: vec![
+                    kf(qi(0), eu(500_000), InterpMode::Linear, None),
+                    kf(qi(4), eu(2_500_000), InterpMode::Linear, None),
+                ],
+                gauge: EpochGauge::default(),
+                end_inclusive: false,
+                regime: Regime::Auto,
+                junction_from_prev: Junction::Continuous,
+            })],
+            l2: None,
+        },
+    )
+    .unwrap();
+
+    for clear_l2 in [false, true] {
+        let mut candidate = c5_off.clone();
+        if clear_l2 {
+            candidate.base_l2.sparse_events.clear();
+        }
+        let seeded = seed_base_from_keep(
+            &candidate,
+            (500_000, 2_500_000),
+            &[KeepLayer::Beats, KeepLayer::Micro],
+        );
+        let reopened = reopen_keep(
+            &seeded,
+            (500_000, 2_500_000),
+            &[KeepLayer::Beats, KeepLayer::Micro],
+        );
+        let evs: Vec<i64> = render(&reopened)
+            .unwrap()
+            .rhythm_events
+            .into_iter()
+            .map(|e| e.at_us)
+            .collect();
+        assert_eq!(evs, vec![1_015_000], "clear_l2={clear_l2}");
+    }
+}
+
+#[test]
+fn test_w7_f03_ap04_ap05_zero_scale_malformed_migrate_and_dos_loop_bombs_never_panic_or_hang() {
+    // AP04a: FrozenCurveSegment.gauge.scale = 0
+    let zero_scale_ov: RhythmGrammarV2 = serde_json::from_str(
+        r#"{
+            "version": "rhythm-grammar-ir.v2",
+            "durationUs": 4000000,
+            "overlays": [{
+                "id": "kp_bad",
+                "rangeUs": [0, 2000000],
+                "frozenBeats": {
+                    "windows": [{"startUs": 0, "endUs": 2000000}],
+                    "curves": [{
+                        "epochId": "ep_ghost",
+                        "gauge": {"scale": 0},
+                        "qRef0": 0, "qRef1": 4,
+                        "atUs0": 0, "atUs1": 2000000,
+                        "clipRangeUs": [0, 2000000]
+                    }]
+                }
+            }],
+            "baseL2": {"sparseEvents": [{"id": "sp_boom", "epochId": "ep_ghost", "q": 1}]}
+        }"#,
+    )
+    .unwrap();
+    let errs_ov = validate(&zero_scale_ov);
+    assert!(!errs_ov.is_empty());
+    assert_eq!(canonical_signature(&zero_scale_ov, None).len(), 16);
+
+    // AP04d: PulseEpoch.gauge.scale = 0 passed directly to canonical_signature / render_unchecked
+    let zero_scale_ep: RhythmGrammarV2 = serde_json::from_str(
+        r#"{
+            "version": "rhythm-grammar-ir.v2",
+            "durationUs": 2000000,
+            "baseTimeline": [{
+                "kind": "pulse_epoch", "id": "ep0", "rangeUs": [0, 2000000],
+                "gauge": {"scale": 0},
+                "keyframes": [{"qRef": 0, "atUs": 0}, {"qRef": 4, "atUs": 2000000}]
+            }],
+            "baseL2": {"sparseEvents": [{"id": "sp0", "epochId": "ep0", "q": 1}]}
+        }"#,
+    )
+    .unwrap();
+    assert!(!validate(&zero_scale_ep).is_empty());
+    assert_eq!(canonical_signature(&zero_scale_ep, None).len(), 16);
+
+    // AP04b/c & AP05d: Malformed v1 migrate inputs return clean Err, never panic or loop
+    assert!(
+        migrate_v1_to_v2(
+            r#"{"durationUs":1000000,"l1Timeline":[{"kind":"break_span","id":"b0","rangeUs":[]}]}"#,
+            true
+        )
+        .is_err()
+    );
+    assert!(
+        migrate_v1_to_v2(
+            r#"{"durationUs":2000000,"l1Timeline":[{"kind":"pulse_epoch","id":"ep0","rangeUs":[0,2000000],"keyframes":[{"qRef":0,"atUs":0},{"qRef":4,"atUs":2000000}]}],"l2MicroSpans":[{"id":"ms0","epochId":"ep0","qStart":0,"qEnd":4,"grouping":{"baseDivision":0,"steps":[1]}}]}"#,
+            true
+        )
+        .is_err()
+    );
+    assert!(
+        migrate_v1_to_v2(
+            r#"{"durationUs":2000000,"l1Timeline":[{"kind":"pulse_epoch","id":"ep0","rangeUs":[0,2000000],"tailBeatSpanUs":0,"keyframes":[{"qRef":0,"atUs":0,"interpToNext":"pchip"},{"qRef":2,"atUs":1000000,"interpToNext":"pchip"},{"qRef":3,"atUs":1500000}]}]}"#,
+            true
+        )
+        .is_err()
+    );
+    assert!(
+        migrate_v1_to_v2(
+            r#"{"durationUs":2000000,"l1Timeline":[{"kind":"pulse_epoch","id":"ep0","rangeUs":[0,2000000],"keyframes":[{"qRef":0,"atUs":0},{"qRef":4,"atUs":2000000}]}],"l2MicroSpans":[{"id":"ms0","epochId":"ep0","qStart":0,"qEnd":4,"grouping":{"baseDivision":1,"steps":[0],"activeStepMask":[false]}}]}"#,
+            true
+        )
+        .is_err()
+    );
+
+    // AP05a: MotifInstance qEnd = 200_000 on 4-beat epoch finishes instantaneously
+    let dos_motif: RhythmGrammarV2 = serde_json::from_str(
+        r#"{
+            "version": "rhythm-grammar-ir.v2",
+            "durationUs": 2000000,
+            "baseTimeline": [{
+                "kind": "pulse_epoch", "id": "ep_0", "rangeUs": [0, 2000000],
+                "keyframes": [{"qRef": 0, "atUs": 0}, {"qRef": 4, "atUs": 2000000}]
+            }],
+            "baseL2": {
+                "motifs": {"m_dos": {"id": "m_dos", "lengthQ": {"num": 1, "den": 10000}, "events": []}},
+                "instances": [{"id": "mi_dos", "epochId": "ep_0", "motifId": "m_dos", "qStart": 0, "qEnd": 200000}]
+            }
+        }"#,
+    )
+    .unwrap();
+    assert!(validate(&dos_motif).is_empty());
+
+    // AP05b: SpanTupletSpec.count = 500_000_000 & divisions > 96 rejected cleanly without hanging
+    let dos_tuplet: RhythmGrammarV2 = serde_json::from_str(
+        r#"{
+            "version": "rhythm-grammar-ir.v2",
+            "durationUs": 2000000,
+            "baseTimeline": [{
+                "kind": "pulse_epoch", "id": "ep_0", "rangeUs": [0, 2000000],
+                "keyframes": [{"qRef": 0, "atUs": 0}, {"qRef": 4, "atUs": 2000000}]
+            }],
+            "baseL2": {
+                "timeFields": [{
+                    "id": "tf_dos", "epochId": "ep_0", "qStart": 100, "qEnd": 101,
+                    "divisions": [100000],
+                    "spanTuplets": [{"spanBeats": 1, "count": 500000000}]
+                }]
+            }
+        }"#,
+    )
+    .unwrap();
+    assert!(validate(&dos_tuplet).len() >= 2);
+    assert!(render_unchecked(&dos_tuplet).rhythm_events.is_empty());
+
+    // AP05c: Invalid-tempo PCHIP stencil with qRef = 500_000_000 rejected cleanly without hanging
+    let dos_pchip: RhythmGrammarV2 = serde_json::from_str(
+        r#"{
+            "version": "rhythm-grammar-ir.v2",
+            "durationUs": 3000000,
+            "baseTimeline": [{
+                "kind": "pulse_epoch", "id": "ep_0", "rangeUs": [500000, 2000000],
+                "keyframes": [
+                    {"qRef": 0, "atUs": 0, "interpToNext": "pchip"},
+                    {"qRef": 500000000, "atUs": 2000000, "interpToNext": "pchip"},
+                    {"qRef": 500000001, "atUs": 2500000}
+                ]
+            }]
+        }"#,
+    )
+    .unwrap();
+    assert!(!validate(&dos_pchip).is_empty());
+}
+
+#[test]
+fn test_w7_f04_ap03_i64_min_max_overflow_bypasses_rejected_cleanly() {
+    let mut base = RhythmGrammarV2::new(2_000_000);
+    base.base_timeline = vec![TimelineElement::PulseEpoch(PulseEpoch {
+        id: "ep_0".into(),
+        range_us: (0, 2_000_000),
+        keyframes: vec![
+            kf(qi(0), eu(0), InterpMode::Linear, None),
+            kf(qi(4), eu(2_000_000), InterpMode::Linear, None),
+        ],
+        gauge: EpochGauge::default(),
+        end_inclusive: false,
+        regime: Regime::Auto,
+        junction_from_prev: Junction::SongStart,
+    })];
+
+    // AP03a: offsetUs = i64::MIN triggers offsetUs bound error without debug panic or wraparound
+    let mut doc_off = base.clone();
+    doc_off.base_l2.sparse_events.push(SparseRhythmEvent {
+        id: "sp_min".into(),
+        epoch_id: "ep_0".into(),
+        q: qi(1),
+        layer: VoiceLayer::Pulse,
+        salience: Salience::Normal,
+        articulation: Articulation::Hit,
+        resolves_beat_q: None,
+        resolves_epoch_id: None,
+        weight: None,
+        offset_us: i64::MIN,
+    });
+    let errs_off = validate(&doc_off);
+    assert!(errs_off.iter().any(|e| e.contains("offsetUs")));
+
+    // AP03b: StandaloneBeat.holdUs = i64::MAX rejected without wrapping negative
+    let mut doc_hold = RhythmGrammarV2::new(10_000_000);
+    doc_hold.base_timeline = vec![TimelineElement::StandaloneBeat(StandaloneBeat {
+        id: "sb_overflow".into(),
+        at_us: 1_000_000,
+        hold_us: i64::MAX,
+        downbeat: None,
+    })];
+    let errs_hold = validate(&doc_hold);
+    assert!(errs_hold.iter().any(|e| e.contains("holdUs")));
+
+    // AP03c: Rational numerator i64::MIN on resolvesBeatQ & ExactUs atUs = i64::MIN rejected
+    let mut doc_qmin = base.clone();
+    doc_qmin.base_l2.sparse_events.push(SparseRhythmEvent {
+        id: "sp_qmin".into(),
+        epoch_id: "ep_0".into(),
+        q: qi(1),
+        layer: VoiceLayer::Pulse,
+        salience: Salience::Normal,
+        articulation: Articulation::Hit,
+        resolves_beat_q: Some(Rational::from_int(i64::MIN)),
+        resolves_epoch_id: None,
+        weight: None,
+        offset_us: 0,
+    });
+    assert!(
+        validate(&doc_qmin)
+            .iter()
+            .any(|e| e.contains("MAX_SAFE_INTEGER"))
+    );
+
+    let mut doc_atus_min = base.clone();
+    if let TimelineElement::PulseEpoch(ref mut ep) = doc_atus_min.base_timeline[0] {
+        ep.keyframes[0].at_us = ExactUs::from_int(i64::MIN);
+    }
+    assert!(
+        validate(&doc_atus_min)
+            .iter()
+            .any(|e| e.contains("MAX_SAFE_INTEGER"))
+    );
+
+    // AP03d: shift_ir(i64::MAX) saturates non-negative and fails validate() cleanly
+    let shifted = shift_ir(&base, i64::MAX);
+    assert_eq!(shifted.duration_us, i64::MAX);
+    assert!(!validate(&shifted).is_empty());
+}
+
+#[test]
+fn test_w7_f05_ap07b_masked_break_span_under_keep_beats_preserves_continuous_cross_boundary_lead_in()
+ {
+    let mut motifs = BTreeMap::new();
+    motifs.insert(
+        "m_ant".into(),
+        MotifDef {
+            id: "m_ant".into(),
+            length_q: qi(4),
+            lead_in_q: q(-1, 2),
+            events: vec![
+                MotifEvent {
+                    dq: q(-1, 2),
+                    salience: Salience::Accent,
+                    articulation: Articulation::Anticipate,
+                    resolves_dq: Some(qi(0)),
+                    weight: None,
+                    offset_us: 0,
+                },
+                MotifEvent {
+                    dq: qi(0),
+                    salience: Salience::Normal,
+                    articulation: Articulation::Rest,
+                    resolves_dq: None,
+                    weight: None,
+                    offset_us: 0,
+                },
+            ],
+        },
+    );
+    let mut doc = RhythmGrammarV2::new(4_000_000);
+    doc.base_timeline = vec![TimelineElement::PulseEpoch(PulseEpoch {
+        id: "ep_0".into(),
+        range_us: (0, 4_000_000),
+        keyframes: vec![
+            kf(qi(0), eu(0), InterpMode::Linear, Some(true)),
+            kf(qi(8), eu(4_000_000), InterpMode::Linear, None),
+        ],
+        gauge: EpochGauge::default(),
+        end_inclusive: false,
+        regime: Regime::Auto,
+        junction_from_prev: Junction::SongStart,
+    })];
+    doc.base_l2 = BaseL2 {
+        time_fields: vec![],
+        motifs,
+        instances: vec![MotifInstance {
+            id: "mi_0".into(),
+            epoch_id: "ep_0".into(),
+            motif_id: "m_ant".into(),
+            q_start: qi(0),
+            q_end: qi(8),
+            layer: VoiceLayer::Pulse,
+            q_origin: qi(0),
+        }],
+        sparse_events: vec![],
+    };
+
+    let kept = apply_keep(
+        &doc,
+        "kp_0_2m",
+        (0, 2_000_000),
+        &[KeepLayer::Beats],
+        KeepStage::HumanAccepted,
+    )
+    .unwrap();
+    let patched = splice_c5_patch(
+        &kept,
+        (0, 2_000_000),
+        C5Patch {
+            timeline: vec![TimelineElement::BreakSpan(BreakSpan {
+                id: "brk_masked".into(),
+                range_us: (0, 2_000_000),
+            })],
+            l2: None,
+        },
+    )
+    .unwrap();
+    let rend = render(&patched).unwrap();
+    assert!(rend.break_ranges_us.is_empty());
+    let ants: Vec<i64> = rend
+        .rhythm_events
+        .iter()
+        .filter(|e| e.articulation == Articulation::Anticipate)
+        .map(|e| e.at_us)
+        .collect();
+    assert_eq!(ants, vec![1_750_000, 3_750_000]);
+}

@@ -481,10 +481,11 @@ define_bounded_rational!(Rational, MAX_Q_DEN);
 
 impl ExactUs {
     /// Exact integer microsecond translation `ExactUs(n, d) + delta = ExactUs(n + delta*d, d)`.
+    /// Clamps numerator to `[i64::MIN, i64::MAX]` on extreme `delta_us` so overflow never wraps sign.
     pub fn shifted(self, delta_us: i64) -> Self {
         let next = i128::from(self.num) + i128::from(delta_us) * i128::from(self.den);
         Self {
-            num: next as i64,
+            num: next.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
             den: self.den,
         }
     }

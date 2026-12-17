@@ -18,9 +18,9 @@ use crate::curve::{
 use crate::rational::{Frac128, Rational, gcd_u64, us_to_sample};
 use crate::types::{
     Articulation, BadgeKind, EpochGauge, EpochSummary, FrozenCurveSegment, InterpMode, Junction,
-    KeepLayer, KeepOverlay, L2Badge, PulseEpoch, Realization, RenderedBeat, RenderedGrammarV2,
-    RenderedRhythmEvent, RhythmGrammarV2, Salience, SwingSpec, TimeWindow, TimelineElement,
-    VoiceLayer,
+    KeepLayer, KeepOverlay, L2Badge, MAX_L2_DIVISIONS, PulseEpoch, Realization, RenderedBeat,
+    RenderedGrammarV2, RenderedRhythmEvent, RhythmGrammarV2, Salience, SwingSpec, TimeWindow,
+    TimelineElement, VoiceLayer,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -69,7 +69,7 @@ pub fn subtract_windows_half_open(ranges: &[(i64, i64)], wins: &[TimeWindow]) ->
             continue;
         }
         let w_lo = w.start_us;
-        let w_hi = w.end_us + 1;
+        let w_hi = w.end_us.saturating_add(1);
         let mut nxt = Vec::with_capacity(cur.len());
         for (a, b) in cur {
             if w_hi <= a || w_lo >= b {
@@ -99,7 +99,7 @@ pub fn intersect_windows_half_open(ranges: &[(i64, i64)], wins: &[TimeWindow]) -
                 continue;
             }
             let lo = a.max(w.start_us);
-            let hi = b.min(w.end_us + 1);
+            let hi = b.min(w.end_us.saturating_add(1));
             if lo < hi {
                 out.push((lo, hi));
             }
@@ -216,7 +216,7 @@ pub fn eval_q_with_beat_overlays(
             continue;
         };
         for seg in &fb.curves {
-            if seg.epoch_id != ep_id {
+            if seg.epoch_id != ep_id || seg.gauge.scale.num() <= 0 || seg.q_ref1 <= seg.q_ref0 {
                 continue;
             }
             let qr = (qw - seg.gauge.phase_offset.to_frac128()) / seg.gauge.scale.to_frac128();
@@ -233,7 +233,7 @@ pub fn eval_q_with_beat_overlays(
                 {
                     if !is_int && seg.hold_us0 > 0 {
                         let d_lo = seg.at_us0.floor_half_up();
-                        if d_lo <= t_fr && t_fr <= d_lo + seg.hold_us0 {
+                        if d_lo <= t_fr && t_fr <= d_lo.saturating_add(seg.hold_us0) {
                             return None;
                         }
                     }
@@ -244,6 +244,9 @@ pub fn eval_q_with_beat_overlays(
     }
 
     let ep = ep?;
+    if ep.gauge.scale.num() <= 0 {
+        return None;
+    }
     let qr = (qw - ep.gauge.phase_offset.to_frac128()) / ep.gauge.scale.to_frac128();
     let t_b = eval_epoch_segs_us(base_segs, qr)?;
     if t_b < ep.range_us.0 || t_b > ep.range_us.1 || (!ep.end_inclusive && t_b == ep.range_us.1) {
@@ -275,6 +278,7 @@ fn eval_span_badge_ranges(
 
     if let Some(ep) = ep
         && !base_segs.is_empty()
+        && ep.gauge.scale.num() > 0
     {
         let s = ep.gauge.scale.to_frac128();
         let phi = ep.gauge.phase_offset.to_frac128();
@@ -305,7 +309,7 @@ fn eval_span_badge_ranges(
             continue;
         }
         for s in &fb.curves {
-            if s.epoch_id != ep_id {
+            if s.epoch_id != ep_id || s.gauge.scale.num() <= 0 || s.q_ref1 <= s.q_ref0 {
                 continue;
             }
             let sc = s.gauge.scale.to_frac128();
@@ -316,7 +320,7 @@ fn eval_span_badge_ranges(
                 let t0 = eval_segment_us(s, q0_r);
                 let t1 = eval_segment_us(s, q1_r);
                 let lo = s.clip_range_us.0.max(t0);
-                let hi_cap = s.clip_range_us.1 + i64::from(s.end_inclusive);
+                let hi_cap = s.clip_range_us.1.saturating_add(i64::from(s.end_inclusive));
                 let hi = hi_cap.min(t1);
                 if lo < hi {
                     raw.extend(intersect_windows_half_open(
@@ -338,6 +342,8 @@ struct EffectiveEpochInfo {
     end_inclusive: bool,
     q_min: Rational,
     q_max: Rational,
+    l2_q_min: Frac128,
+    l2_q_max: Frac128,
     is_continuous_from_prev: bool,
 }
 
@@ -353,6 +359,9 @@ fn convert_cross_scale_delta(
     scale_self: Rational,
     scale_other: Rational,
 ) -> Option<Rational> {
+    if scale_self.num() <= 0 || scale_other.num() <= 0 {
+        return None;
+    }
     let f = delta_self.to_frac128() * (scale_other.to_frac128() / scale_self.to_frac128());
     Rational::from_frac_bounded(f).ok()
 }
@@ -481,7 +490,7 @@ pub fn render_unchecked(doc: &RhythmGrammarV2) -> RenderedGrammarV2 {
                 .filter(|k| k.hold_us > 0)
                 .map(|k| {
                     let t0 = k.at_us.floor_half_up();
-                    (t0, t0 + k.hold_us)
+                    (t0, t0.saturating_add(k.hold_us))
                 })
                 .collect();
             let has_pchip = ep
@@ -502,6 +511,8 @@ pub fn render_unchecked(doc: &RhythmGrammarV2) -> RenderedGrammarV2 {
                     end_inclusive: ep.end_inclusive,
                     q_min,
                     q_max,
+                    l2_q_min: q_min.to_frac128(),
+                    l2_q_max: q_max.to_frac128(),
                     is_continuous_from_prev: ep.junction_from_prev == Junction::Continuous,
                 },
             );
@@ -525,6 +536,9 @@ pub fn render_unchecked(doc: &RhythmGrammarV2) -> RenderedGrammarV2 {
             && !beats_wins_by_ov[idx].is_empty()
         {
             for seg in &fb.curves {
+                if seg.gauge.scale.num() <= 0 || seg.q_ref1 <= seg.q_ref0 {
+                    continue;
+                }
                 frozen_ep_ids.insert(seg.epoch_id.clone());
                 if seg.interp == InterpMode::Pchip {
                     pchip_map.insert(seg.epoch_id.clone(), true);
@@ -538,7 +552,7 @@ pub fn render_unchecked(doc: &RhythmGrammarV2) -> RenderedGrammarV2 {
     }
 
     for (fid, mut fsegs) in frozen_segs_by_ep {
-        if !eff_map.contains_key(&fid) && !fsegs.is_empty() {
+        if !fsegs.is_empty() {
             fsegs.sort_by_key(|a| a.q_ref0);
             let min_lo = fsegs.iter().map(|s| s.clip_range_us.0).min().unwrap_or(0);
             let (max_hi, end_inc) = fsegs
@@ -549,18 +563,23 @@ pub fn render_unchecked(doc: &RhythmGrammarV2) -> RenderedGrammarV2 {
             let gauge = fsegs[0].gauge.clone();
             let q_min = time_to_q_bounds_on_segs(&gauge, &fsegs, min_lo).1;
             let q_max = time_to_q_bounds_on_segs(&gauge, &fsegs, max_hi).1;
-            eff_map.insert(
-                fid,
-                EffectiveEpochInfo {
+            eff_map
+                .entry(fid)
+                .and_modify(|info| {
+                    info.l2_q_min = info.l2_q_min.min(q_min.to_frac128());
+                    info.l2_q_max = info.l2_q_max.max(q_max.to_frac128());
+                })
+                .or_insert(EffectiveEpochInfo {
                     gauge,
                     segs: fsegs,
                     range_us: (min_lo, max_hi),
                     end_inclusive: end_inc,
                     q_min,
                     q_max,
+                    l2_q_min: q_min.to_frac128(),
+                    l2_q_max: q_max.to_frac128(),
                     is_continuous_from_prev: min_lo > 0,
-                },
-            );
+                });
         }
     }
 
@@ -658,7 +677,7 @@ pub fn render_unchecked(doc: &RhythmGrammarV2) -> RenderedGrammarV2 {
         ) else {
             return;
         };
-        let t_us = t0 + off;
+        let t_us = t0.saturating_add(off);
         if owner_index(&doc.overlays, KeepLayer::Micro, t0).is_some()
             || owner_index(&doc.overlays, KeepLayer::Micro, t_us).is_some()
         {
@@ -708,7 +727,7 @@ pub fn render_unchecked(doc: &RhythmGrammarV2) -> RenderedGrammarV2 {
             } else {
                 tags.push(format!("Tuplet {}:{}/{}", st.count, sb.num(), sb.den()));
             }
-            if st.emit_ticks && sb.num() > 0 && st.count >= 2 {
+            if st.emit_ticks && sb.num() > 0 && (2..=MAX_L2_DIVISIONS).contains(&st.count) {
                 let kt = if sb.is_integer() {
                     format!("tuplet_{}_{}", st.count, sb.num())
                 } else {
@@ -716,16 +735,33 @@ pub fn render_unchecked(doc: &RhythmGrammarV2) -> RenderedGrammarV2 {
                 };
                 let sb_f = sb.to_frac128();
                 let qo_f = tf.q_origin.to_frac128();
-                let mut kc = ((tf.q_start.to_frac128() - qo_f) / sb_f).floor_i64();
-                loop {
+                let qs_raw = tf.q_start.to_frac128();
+                let qe_raw = tf.q_end.to_frac128();
+                let mut kc_lo = ((qs_raw - qo_f) / sb_f).floor_i64();
+                let mut kc_hi = ((qe_raw - qo_f) / sb_f).ceil_i64();
+                if kc_hi.saturating_sub(kc_lo) > 512 {
+                    let (q_b_lo, q_b_hi) = eff_map
+                        .get(&tf.epoch_id)
+                        .map_or((Frac128::ZERO, Frac128::ZERO), |i| (i.l2_q_min, i.l2_q_max));
+                    let eff_qs = qs_raw.max(q_b_lo - Frac128::ONE);
+                    let eff_qe = qe_raw.min(q_b_hi + Frac128::ONE);
+                    if eff_qs >= eff_qe {
+                        continue;
+                    }
+                    kc_lo = ((eff_qs - qo_f) / sb_f).floor_i64();
+                    kc_hi = ((eff_qe - qo_f) / sb_f)
+                        .ceil_i64()
+                        .min(kc_lo.saturating_add(250_000));
+                }
+                for kc in kc_lo..=kc_hi {
                     let w0 = qo_f + sb_f * Frac128::from_int(kc);
-                    if w0 >= tf.q_end.to_frac128() {
+                    if w0 >= qe_raw {
                         break;
                     }
                     for j in 0..st.count {
                         let qp_f = w0 + sb_f * Frac128::new(i128::from(j), i128::from(st.count));
-                        if tf.q_start.to_frac128() <= qp_f
-                            && qp_f < tf.q_end.to_frac128()
+                        if qs_raw <= qp_f
+                            && qp_f < qe_raw
                             && let Ok(qp) = Rational::from_frac_bounded(qp_f)
                             && !qp.is_integer()
                         {
@@ -748,21 +784,34 @@ pub fn render_unchecked(doc: &RhythmGrammarV2) -> RenderedGrammarV2 {
                             );
                         }
                     }
-                    kc += 1;
                 }
             }
         }
 
         let mut seen_q: HashSet<Rational> = HashSet::new();
-        let mut sorted_divs: Vec<i64> = tf.divisions.iter().copied().filter(|&d| d > 1).collect();
+        let mut sorted_divs: Vec<i64> = tf
+            .divisions
+            .iter()
+            .copied()
+            .filter(|&d| (2..=MAX_L2_DIVISIONS).contains(&d))
+            .collect();
         sorted_divs.sort_unstable();
         for d in sorted_divs {
             tags.push(format!("1/{d}"));
-            let qi_lo = tf.q_start.floor_i64();
-            let qi_hi = tf.q_end.ceil_i64();
+            let mut qi_lo = tf.q_start.floor_i64();
+            let mut qi_hi = tf.q_end.ceil_i64();
+            if qi_hi.saturating_sub(qi_lo) > 512 {
+                let (q_b_lo, q_b_hi) = eff_map
+                    .get(&tf.epoch_id)
+                    .map_or((Frac128::ZERO, Frac128::ZERO), |i| (i.l2_q_min, i.l2_q_max));
+                qi_lo = qi_lo.max(q_b_lo.floor_i64().saturating_sub(1));
+                qi_hi = qi_hi
+                    .min(q_b_hi.ceil_i64().saturating_add(1))
+                    .min(qi_lo.saturating_add(250_000));
+            }
             for qi in qi_lo..qi_hi {
                 for j in 1..d {
-                    let Ok(qp) = Rational::new(qi * d + j, d) else {
+                    let Ok(qp) = Rational::new(qi.saturating_mul(d).saturating_add(j), d) else {
                         continue;
                     };
                     if tf.q_start <= qp && qp < tf.q_end && seen_q.insert(qp) {
@@ -843,115 +892,160 @@ pub fn render_unchecked(doc: &RhythmGrammarV2) -> RenderedGrammarV2 {
                 && me.resolves_dq == Some(Rational::ZERO)
         });
 
-        let len_f = md.length_q.to_frac128();
-        let qo_f = inst.q_origin.to_frac128();
-        let qs_f = inst.q_start.to_frac128();
-        let qe_f = inst.q_end.to_frac128();
-        let lead_f = md.lead_in_q.to_frac128();
-
-        let c_lo = ((qs_f - qo_f) / len_f).floor_i64();
-        let c_hi = ((qe_f - qo_f - lead_f) / len_f).ceil_i64();
-
-        for cyc in c_lo..=c_hi {
-            let orig_f = qo_f + len_f * Frac128::from_int(cyc);
-            let Ok(orig) = Rational::from_frac_bounded(orig_f) else {
-                continue;
-            };
-            let skip_unpaired_rest_0 = has_neg_ant_to_0 && orig == q_ep_min && prev_ref.is_none();
-
-            for me in &md.events {
-                let qp_f = orig_f + me.dq.to_frac128();
-                if qp_f < qs_f + lead_f || qp_f >= qe_f {
-                    continue;
+        if !md.events.is_empty() {
+            let len_f = md.length_q.to_frac128();
+            let qo_f = inst.q_origin.to_frac128();
+            let qs_f = inst.q_start.to_frac128();
+            let qe_f = inst.q_end.to_frac128();
+            let lead_f = md.lead_in_q.to_frac128();
+            let mut c_lo = ((qs_f - qo_f) / len_f).floor_i64();
+            let mut c_hi = ((qe_f - qo_f - lead_f) / len_f).ceil_i64();
+            if c_hi.saturating_sub(c_lo) > 256 {
+                let min_dq = md
+                    .events
+                    .iter()
+                    .map(|e| e.dq.to_frac128())
+                    .min()
+                    .unwrap_or(Frac128::ZERO)
+                    .min(lead_f);
+                let max_dq = md
+                    .events
+                    .iter()
+                    .map(|e| e.dq.to_frac128())
+                    .max()
+                    .unwrap_or(Frac128::ZERO);
+                let q_lo_eff = if let Some(prev) = prev_ref
+                    && cur_info.gauge.scale.num() > 0
+                    && prev.scale.num() > 0
+                    && let Some(p_info) = eff_map.get(&prev.id)
+                {
+                    let prev_span =
+                        (p_info.l2_q_max - p_info.l2_q_min + Frac128::ONE).max(Frac128::ONE);
+                    let self_reach =
+                        prev_span * cur_info.gauge.scale.to_frac128() / prev.scale.to_frac128();
+                    cur_info.l2_q_min.min(q_ep_min.to_frac128() - self_reach) - Frac128::ONE
+                } else {
+                    cur_info.l2_q_min.min(q_ep_min.to_frac128()) - Frac128::ONE
+                };
+                let orig_min = (qs_f + lead_f).max(q_lo_eff) - max_dq;
+                let orig_max = qe_f.min(cur_info.l2_q_max + Frac128::ONE) - min_dq;
+                if orig_min > orig_max {
+                    c_lo = 1;
+                    c_hi = 0;
+                } else {
+                    c_lo = c_lo.max(((orig_min - qo_f) / len_f).floor_i64());
+                    c_hi = c_hi
+                        .min(((orig_max - qo_f) / len_f).ceil_i64())
+                        .min(c_lo.saturating_add(250_000));
                 }
-                let Ok(qp) = Rational::from_frac_bounded(qp_f) else {
+            }
+
+            for cyc in c_lo..=c_hi {
+                let orig_f = qo_f + len_f * Frac128::from_int(cyc);
+                let Ok(orig) = Rational::from_frac_bounded(orig_f) else {
                     continue;
                 };
-                if qp < q_ep_min {
-                    // R02: Cross-epoch negative leadInQ converted across scale ratio onto winning prev_ref
-                    if let Some(prev) = prev_ref {
-                        let Ok(dq_self) =
-                            Rational::from_frac_bounded(qp.to_frac128() - q_ep_min.to_frac128())
-                        else {
-                            continue;
-                        };
-                        let Some(dq_prev) =
-                            convert_cross_scale_delta(dq_self, cur_info.gauge.scale, prev.scale)
-                        else {
-                            continue;
-                        };
-                        let Ok(q_on_prev) = Rational::from_frac_bounded(
-                            prev.q_at_junction.to_frac128() + dq_prev.to_frac128(),
-                        ) else {
-                            continue;
-                        };
-                        if !sparse_override_keys.is_empty()
-                            && sparse_override_keys.contains(&(
-                                prev.id.as_str(),
-                                inst.layer,
-                                q_on_prev,
-                            ))
-                        {
-                            continue;
-                        }
-                        let res_q = me.resolves_dq.and_then(|rdq| {
-                            Rational::from_frac_bounded(orig_f + rdq.to_frac128()).ok()
-                        });
-                        let res_eid = match res_q {
-                            Some(rq) if rq >= q_ep_min => Some(inst.epoch_id.as_str()),
-                            _ => None,
-                        };
-                        let sw = active_swing(&sw_by_ep, &prev.id, q_on_prev);
-                        emit_ev(
-                            &mut base_evs,
-                            &inst.id,
-                            &prev.id,
-                            q_on_prev,
-                            "rhythm",
-                            inst.layer,
-                            me.salience,
-                            me.articulation,
-                            res_eid,
-                            res_q,
-                            me.weight,
-                            me.offset_us,
-                            sw.as_ref(),
-                            None,
-                            Some(&inst.motif_id),
-                        );
+                let skip_unpaired_rest_0 =
+                    has_neg_ant_to_0 && orig == q_ep_min && prev_ref.is_none();
+
+                for me in &md.events {
+                    let qp_f = orig_f + me.dq.to_frac128();
+                    if qp_f < qs_f + lead_f || qp_f >= qe_f {
+                        continue;
                     }
-                    continue;
+                    let Ok(qp) = Rational::from_frac_bounded(qp_f) else {
+                        continue;
+                    };
+                    if qp < q_ep_min {
+                        // R02: Cross-epoch negative leadInQ converted across scale ratio onto winning prev_ref
+                        if let Some(prev) = prev_ref {
+                            let Ok(dq_self) = Rational::from_frac_bounded(
+                                qp.to_frac128() - q_ep_min.to_frac128(),
+                            ) else {
+                                continue;
+                            };
+                            let Some(dq_prev) = convert_cross_scale_delta(
+                                dq_self,
+                                cur_info.gauge.scale,
+                                prev.scale,
+                            ) else {
+                                continue;
+                            };
+                            let Ok(q_on_prev) = Rational::from_frac_bounded(
+                                prev.q_at_junction.to_frac128() + dq_prev.to_frac128(),
+                            ) else {
+                                continue;
+                            };
+                            if !sparse_override_keys.is_empty()
+                                && sparse_override_keys.contains(&(
+                                    prev.id.as_str(),
+                                    inst.layer,
+                                    q_on_prev,
+                                ))
+                            {
+                                continue;
+                            }
+                            let res_q = me.resolves_dq.and_then(|rdq| {
+                                Rational::from_frac_bounded(orig_f + rdq.to_frac128()).ok()
+                            });
+                            let res_eid = match res_q {
+                                Some(rq) if rq >= q_ep_min => Some(inst.epoch_id.as_str()),
+                                _ => None,
+                            };
+                            let sw = active_swing(&sw_by_ep, &prev.id, q_on_prev);
+                            emit_ev(
+                                &mut base_evs,
+                                &inst.id,
+                                &prev.id,
+                                q_on_prev,
+                                "rhythm",
+                                inst.layer,
+                                me.salience,
+                                me.articulation,
+                                res_eid,
+                                res_q,
+                                me.weight,
+                                me.offset_us,
+                                sw.as_ref(),
+                                None,
+                                Some(&inst.motif_id),
+                            );
+                        }
+                        continue;
+                    }
+                    if skip_unpaired_rest_0
+                        && me.dq.is_zero()
+                        && me.articulation == Articulation::Rest
+                    {
+                        continue;
+                    }
+                    if !sparse_override_keys.is_empty()
+                        && sparse_override_keys.contains(&(inst.epoch_id.as_str(), inst.layer, qp))
+                    {
+                        continue;
+                    }
+                    let res_q = me.resolves_dq.and_then(|rdq| {
+                        Rational::from_frac_bounded(orig_f + rdq.to_frac128()).ok()
+                    });
+                    let sw = active_swing(&sw_by_ep, &inst.epoch_id, qp);
+                    emit_ev(
+                        &mut base_evs,
+                        &inst.id,
+                        &inst.epoch_id,
+                        qp,
+                        "rhythm",
+                        inst.layer,
+                        me.salience,
+                        me.articulation,
+                        None,
+                        res_q,
+                        me.weight,
+                        me.offset_us,
+                        sw.as_ref(),
+                        None,
+                        Some(&inst.motif_id),
+                    );
                 }
-                if skip_unpaired_rest_0 && me.dq.is_zero() && me.articulation == Articulation::Rest
-                {
-                    continue;
-                }
-                if !sparse_override_keys.is_empty()
-                    && sparse_override_keys.contains(&(inst.epoch_id.as_str(), inst.layer, qp))
-                {
-                    continue;
-                }
-                let res_q = me
-                    .resolves_dq
-                    .and_then(|rdq| Rational::from_frac_bounded(orig_f + rdq.to_frac128()).ok());
-                let sw = active_swing(&sw_by_ep, &inst.epoch_id, qp);
-                emit_ev(
-                    &mut base_evs,
-                    &inst.id,
-                    &inst.epoch_id,
-                    qp,
-                    "rhythm",
-                    inst.layer,
-                    me.salience,
-                    me.articulation,
-                    None,
-                    res_q,
-                    me.weight,
-                    me.offset_us,
-                    sw.as_ref(),
-                    None,
-                    Some(&inst.motif_id),
-                );
             }
         }
 
@@ -1189,14 +1283,23 @@ pub fn render_unchecked(doc: &RhythmGrammarV2) -> RenderedGrammarV2 {
             TimelineElement::PulseEpoch(ep) => {
                 let segs: &[FrozenCurveSegment] = segs_map.get(&ep.id).map_or(&[], Vec::as_slice);
                 let mut emitted = 0usize;
-                if !ep.keyframes.is_empty() && ep.gauge.scale.num() > 0 {
+                if ep.keyframes.len() >= 2 && ep.gauge.scale.num() > 0 && !segs.is_empty() {
                     let s = ep.gauge.scale.to_frac128();
                     let phi = ep.gauge.phase_offset.to_frac128();
                     let kf_by_q: HashMap<Rational, _> =
                         ep.keyframes.iter().map(|k| (k.q_ref, k)).collect();
-                    let q_lo = (ep.keyframes[0].q_ref.to_frac128() * s + phi).ceil_i64();
-                    let q_hi = (ep.keyframes[ep.keyframes.len() - 1].q_ref.to_frac128() * s + phi)
+                    let mut q_lo = (ep.keyframes[0].q_ref.to_frac128() * s + phi).ceil_i64();
+                    let mut q_hi = (ep.keyframes[ep.keyframes.len() - 1].q_ref.to_frac128() * s
+                        + phi)
                         .floor_i64();
+                    if q_hi.saturating_sub(q_lo) > 10_000
+                        && let Some(info) = eff_map.get(&ep.id)
+                    {
+                        q_lo = q_lo.max(info.q_min.floor_i64().saturating_sub(1));
+                        q_hi = q_hi
+                            .min(info.q_max.ceil_i64().saturating_add(1))
+                            .min(q_lo.saturating_add(250_000));
+                    }
                     for q in q_lo..=q_hi {
                         let qr_f = (Frac128::from_int(q) - phi) / s;
                         let Some(at_us) = eval_epoch_segs_us(segs, qr_f) else {

@@ -55,10 +55,10 @@ fn nearest_in(sorted_ts: &[i64], target: i64) -> Option<i64> {
     }
     let idx = sorted_ts.partition_point(|&x| x < target);
     let mut best_t = None;
-    let mut best_d = CLICK_COINCIDENCE_US + 1;
+    let mut best_d = (CLICK_COINCIDENCE_US as u128) + 1;
     for j in [idx.wrapping_sub(1), idx] {
         if j < sorted_ts.len() {
-            let d = (sorted_ts[j] - target).abs();
+            let d = i128::from(sorted_ts[j]).abs_diff(i128::from(target));
             if d < best_d {
                 best_d = d;
                 best_t = Some(sorted_ts[j]);

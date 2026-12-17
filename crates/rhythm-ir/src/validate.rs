@@ -12,7 +12,7 @@ use crate::render::{intersect_windows_half_open, merge_ranges, render_unchecked}
 use crate::sha256::sha256_hex16;
 use crate::types::{
     Articulation, IR_V2_VERSION, InterpMode, InvariantReport, InvariantViolation,
-    MAX_EVENT_OFFSET_US, MAX_UNFOLDED_PERIOD_US, MIN_CROSS_KEEP_BEAT_SPACING_US,
+    MAX_EVENT_OFFSET_US, MAX_L2_DIVISIONS, MAX_UNFOLDED_PERIOD_US, MIN_CROSS_KEEP_BEAT_SPACING_US,
     MIN_UNFOLDED_PERIOD_US, Realization, RenderedGrammarV2, RhythmGrammarV2, Salience,
     TimelineElement, VoiceLayer,
 };
@@ -20,8 +20,9 @@ use serde::Serialize;
 use std::collections::HashSet;
 
 #[inline]
-fn check_bounded_q(r: Rational, label: impl FnOnce() -> String, errs: &mut Vec<String>) {
-    if r.den() < 1 || r.den() > MAX_Q_DEN || r.num().abs() > JS_MAX_SAFE_INT {
+fn check_bounded_q(r: Rational, label: impl FnOnce() -> String, errs: &mut Vec<String>) -> bool {
+    let max_num = JS_MAX_SAFE_INT as u64;
+    if r.den() < 1 || r.den() > MAX_Q_DEN || r.num().unsigned_abs() > max_num {
         let lbl = label();
         if r.den() < 1 || r.den() > MAX_Q_DEN {
             errs.push(format!(
@@ -29,18 +30,21 @@ fn check_bounded_q(r: Rational, label: impl FnOnce() -> String, errs: &mut Vec<S
                 r.den()
             ));
         }
-        if r.num().abs() > JS_MAX_SAFE_INT {
+        if r.num().unsigned_abs() > max_num {
             errs.push(format!(
                 "{lbl} numerator {} exceeds JS MAX_SAFE_INTEGER",
                 r.num()
             ));
         }
+        return false;
     }
+    true
 }
 
 #[inline]
-fn check_bounded_us(r: ExactUs, label: impl FnOnce() -> String, errs: &mut Vec<String>) {
-    if r.den() < 1 || r.den() > MAX_EXACT_US_DEN || r.num().abs() > JS_MAX_SAFE_INT {
+fn check_bounded_us(r: ExactUs, label: impl FnOnce() -> String, errs: &mut Vec<String>) -> bool {
+    let max_num = JS_MAX_SAFE_INT as u64;
+    if r.den() < 1 || r.den() > MAX_EXACT_US_DEN || r.num().unsigned_abs() > max_num {
         let lbl = label();
         if r.den() < 1 || r.den() > MAX_EXACT_US_DEN {
             errs.push(format!(
@@ -48,13 +52,15 @@ fn check_bounded_us(r: ExactUs, label: impl FnOnce() -> String, errs: &mut Vec<S
                 r.den()
             ));
         }
-        if r.num().abs() > JS_MAX_SAFE_INT {
+        if r.num().unsigned_abs() > max_num {
             errs.push(format!(
                 "{lbl} numerator {} exceeds JS MAX_SAFE_INTEGER",
                 r.num()
             ));
         }
+        return false;
     }
+    true
 }
 
 pub fn validate(doc: &RhythmGrammarV2) -> Vec<String> {
@@ -66,7 +72,12 @@ pub fn validate(doc: &RhythmGrammarV2) -> Vec<String> {
 
 pub fn validate_and_render(doc: &RhythmGrammarV2) -> Result<RenderedGrammarV2, Vec<String>> {
     let mut errs = Vec::new();
-    if doc.version != IR_V2_VERSION || doc.duration_us <= 0 || doc.sample_rate_hz <= 0 {
+    if doc.version != IR_V2_VERSION
+        || doc.duration_us <= 0
+        || doc.duration_us > JS_MAX_SAFE_INT
+        || doc.sample_rate_hz <= 0
+        || doc.sample_rate_hz > JS_MAX_SAFE_INT
+    {
         errs.push("Invalid version, durationUs, or sampleRateHz".to_string());
         return Err(errs);
     }
@@ -114,7 +125,8 @@ pub fn validate_and_render(doc: &RhythmGrammarV2) -> Result<RenderedGrammarV2, V
                         sb.id, sb.at_us
                     ));
                 }
-                if sb.hold_us < 0 || sb.at_us + sb.hold_us > dur {
+                if sb.hold_us < 0 || i128::from(sb.at_us) + i128::from(sb.hold_us) > i128::from(dur)
+                {
                     errs.push(format!(
                         "standalone_beat '{}' invalid holdUs={}",
                         sb.id, sb.hold_us
@@ -130,6 +142,7 @@ pub fn validate_and_render(doc: &RhythmGrammarV2) -> Result<RenderedGrammarV2, V
                         "pulse_epoch '{}' invalid rangeUs [{lo}, {hi}]",
                         ep.id
                     ));
+                    can_render = false;
                 }
                 if lo < prev_cursor {
                     errs.push(format!(
@@ -139,16 +152,20 @@ pub fn validate_and_render(doc: &RhythmGrammarV2) -> Result<RenderedGrammarV2, V
                 }
                 prev_cursor = prev_cursor.max(hi);
 
-                check_bounded_q(
+                if !check_bounded_q(
                     ep.gauge.scale,
                     || format!("pulse_epoch '{}'.gauge.scale", ep.id),
                     &mut errs,
-                );
-                check_bounded_q(
+                ) {
+                    can_render = false;
+                }
+                if !check_bounded_q(
                     ep.gauge.phase_offset,
                     || format!("pulse_epoch '{}'.gauge.phaseOffset", ep.id),
                     &mut errs,
-                );
+                ) {
+                    can_render = false;
+                }
                 if ep.gauge.scale.num() <= 0
                     || ep.gauge.phase_offset.num() < 0
                     || ep.gauge.phase_offset >= Rational::ONE
@@ -168,21 +185,26 @@ pub fn validate_and_render(doc: &RhythmGrammarV2) -> Result<RenderedGrammarV2, V
                 }
                 let mut ep_monotone = true;
                 for (k_idx, kf) in ep.keyframes.iter().enumerate() {
-                    check_bounded_q(
+                    if !check_bounded_q(
                         kf.q_ref,
                         || format!("pulse_epoch '{}'.keyframes[{k_idx}].qRef", ep.id),
                         &mut errs,
-                    );
-                    check_bounded_us(
+                    ) {
+                        can_render = false;
+                    }
+                    if !check_bounded_us(
                         kf.at_us,
                         || format!("pulse_epoch '{}'.keyframes[{k_idx}].atUs", ep.id),
                         &mut errs,
-                    );
-                    if kf.hold_us < 0 {
+                    ) {
+                        can_render = false;
+                    }
+                    if kf.hold_us < 0 || kf.hold_us > JS_MAX_SAFE_INT {
                         errs.push(format!(
-                            "pulse_epoch '{}'.keyframes[{k_idx}] negative holdUs",
+                            "pulse_epoch '{}'.keyframes[{k_idx}] invalid holdUs",
                             ep.id
                         ));
+                        can_render = false;
                     }
                 }
                 let s_float = if ep.gauge.scale.num() > 0 {
@@ -210,6 +232,7 @@ pub fn validate_and_render(doc: &RhythmGrammarV2) -> Result<RenderedGrammarV2, V
                             "pulse_epoch '{}' interval [{}, {}] mean active period {:.1} us outside [{MIN_UNFOLDED_PERIOD_US}, {MAX_UNFOLDED_PERIOD_US}]",
                             ep.id, ka.q_ref, kb.q_ref, mean_p
                         ));
+                        can_render = false;
                     }
                 }
                 if ep_monotone
@@ -236,6 +259,7 @@ pub fn validate_and_render(doc: &RhythmGrammarV2) -> Result<RenderedGrammarV2, V
                                     "pulse_epoch '{}' PCHIP instantaneous period [{min_eff:.1}, {max_eff:.1}] us outside [{MIN_UNFOLDED_PERIOD_US}, {MAX_UNFOLDED_PERIOD_US}]",
                                     ep.id
                                 ));
+                                can_render = false;
                             }
                         }
                     }
@@ -265,28 +289,135 @@ pub fn validate_and_render(doc: &RhythmGrammarV2) -> Result<RenderedGrammarV2, V
             if fb.windows.is_empty() || fb.windows.iter().any(|w| w.is_empty()) {
                 errs.push(format!("overlay '{}'.frozenBeats has empty windows", ov.id));
             }
-            for seg in &fb.curves {
+            for (s_idx, seg) in fb.curves.iter().enumerate() {
                 valid_ep_ids.insert(seg.epoch_id.clone());
-                check_bounded_q(
+                let mut seg_ok = true;
+                if !check_bounded_q(
+                    seg.gauge.scale,
+                    || format!("overlay '{}'.curves[{s_idx}].gauge.scale", ov.id),
+                    &mut errs,
+                ) {
+                    seg_ok = false;
+                }
+                if !check_bounded_q(
+                    seg.gauge.phase_offset,
+                    || format!("overlay '{}'.curves[{s_idx}].gauge.phaseOffset", ov.id),
+                    &mut errs,
+                ) {
+                    seg_ok = false;
+                }
+                if seg.gauge.scale.num() <= 0
+                    || seg.gauge.phase_offset.num() < 0
+                    || seg.gauge.phase_offset >= Rational::ONE
+                {
+                    errs.push(format!(
+                        "Invalid gauge on overlay '{}' FrozenCurveSegment[{}]",
+                        ov.id, s_idx
+                    ));
+                    seg_ok = false;
+                }
+                if let Some(ref m) = seg.gauge.meter
+                    && (m.numerator < 1 || m.denominator < 1)
+                {
+                    errs.push(format!(
+                        "Invalid meter on overlay '{}' FrozenCurveSegment[{}]",
+                        ov.id, s_idx
+                    ));
+                }
+                if !check_bounded_q(
                     seg.q_ref0,
                     || format!("overlay '{}'.curve.qRef0", ov.id),
                     &mut errs,
-                );
-                check_bounded_q(
+                ) {
+                    seg_ok = false;
+                }
+                if !check_bounded_q(
                     seg.q_ref1,
                     || format!("overlay '{}'.curve.qRef1", ov.id),
                     &mut errs,
-                );
-                check_bounded_us(
+                ) {
+                    seg_ok = false;
+                }
+                if !check_bounded_us(
                     seg.at_us0,
                     || format!("overlay '{}'.curve.atUs0", ov.id),
                     &mut errs,
-                );
-                check_bounded_us(
+                ) {
+                    seg_ok = false;
+                }
+                if !check_bounded_us(
                     seg.at_us1,
                     || format!("overlay '{}'.curve.atUs1", ov.id),
                     &mut errs,
-                );
+                ) {
+                    seg_ok = false;
+                }
+                if seg.hold_us0 < 0
+                    || seg.hold_us0 > JS_MAX_SAFE_INT
+                    || !seg.m0.is_finite()
+                    || !seg.m1.is_finite()
+                {
+                    errs.push(format!(
+                        "overlay '{}' FrozenCurveSegment[{s_idx}] invalid holdUs0 or non-finite slope",
+                        ov.id
+                    ));
+                    seg_ok = false;
+                }
+                let (c_lo, c_hi) = seg.clip_range_us;
+                let clip_valid = 0 <= c_lo
+                    && c_hi <= dur
+                    && if seg.end_inclusive {
+                        c_lo <= c_hi
+                    } else {
+                        c_lo < c_hi
+                    };
+                if !clip_valid {
+                    errs.push(format!(
+                        "overlay '{}' FrozenCurveSegment[{s_idx}] invalid clipRangeUs [{c_lo}, {c_hi}]",
+                        ov.id
+                    ));
+                    seg_ok = false;
+                }
+                if seg_ok {
+                    let anc0 = seg.at_us0.to_frac128() + Frac128::from_int(seg.hold_us0);
+                    if seg.q_ref1 <= seg.q_ref0 || seg.at_us1.to_frac128() <= anc0 {
+                        errs.push(format!(
+                            "Non-monotone FrozenCurveSegment[{s_idx}] in overlay '{}'",
+                            ov.id
+                        ));
+                        can_render = false;
+                    } else {
+                        let s_float = seg.gauge.scale.to_f64();
+                        let dy = (seg.at_us1.to_frac128() - anc0).to_f64();
+                        let dq = (seg.q_ref1.to_frac128() - seg.q_ref0.to_frac128()).to_f64();
+                        let mean_p = (dy / dq) / s_float;
+                        if !(mean_p >= (MIN_UNFOLDED_PERIOD_US - 10) as f64
+                            && mean_p <= (MAX_UNFOLDED_PERIOD_US + 10) as f64)
+                        {
+                            errs.push(format!(
+                                "overlay '{}' FrozenCurveSegment[{s_idx}] mean active period {mean_p:.1} us outside [{MIN_UNFOLDED_PERIOD_US}, {MAX_UNFOLDED_PERIOD_US}]",
+                                ov.id
+                            ));
+                            can_render = false;
+                        }
+                        if seg.interp == InterpMode::Pchip {
+                            let (min_d, max_d) = exact_hermite_deriv_bounds(dy, dq, seg.m0, seg.m1);
+                            let min_eff = min_d / s_float;
+                            let max_eff = max_d / s_float;
+                            if min_eff < (MIN_UNFOLDED_PERIOD_US as f64 - 15.0)
+                                || max_eff > (MAX_UNFOLDED_PERIOD_US as f64 + 15.0)
+                            {
+                                errs.push(format!(
+                                    "overlay '{}' FrozenCurveSegment[{s_idx}] PCHIP instantaneous period [{min_eff:.1}, {max_eff:.1}] us outside [{MIN_UNFOLDED_PERIOD_US}, {MAX_UNFOLDED_PERIOD_US}]",
+                                    ov.id
+                                ));
+                                can_render = false;
+                            }
+                        }
+                    }
+                } else {
+                    can_render = false;
+                }
             }
         }
         if let Some(ref fm) = ov.frozen_micro
@@ -331,11 +462,16 @@ pub fn validate_and_render(doc: &RhythmGrammarV2) -> Result<RenderedGrammarV2, V
         if tf.q_start >= tf.q_end {
             errs.push(format!("timeField '{}' requires qStart < qEnd", tf.id));
         }
-        if tf.divisions.iter().any(|&d| d < 1) {
+        if tf
+            .divisions
+            .iter()
+            .any(|&d| !(1..=MAX_L2_DIVISIONS).contains(&d))
+        {
             errs.push(format!(
-                "timeField '{}' invalid divisions {:?}",
+                "timeField '{}' invalid divisions {:?} (must be in 1..={MAX_L2_DIVISIONS})",
                 tf.id, tf.divisions
             ));
+            can_render = false;
         }
         if let Some(ref sw) = tf.swing {
             check_bounded_q(
@@ -343,7 +479,11 @@ pub fn validate_and_render(doc: &RhythmGrammarV2) -> Result<RenderedGrammarV2, V
                 || format!("timeField '{}'.swing.ratio", tf.id),
                 &mut errs,
             );
-            if sw.grid_div < 1 || sw.ratio < min_swing || sw.ratio > max_swing {
+            if sw.grid_div < 1
+                || sw.grid_div > MAX_L2_DIVISIONS
+                || sw.ratio < min_swing
+                || sw.ratio > max_swing
+            {
                 errs.push(format!("timeField '{}' invalid swing {sw:?}", tf.id));
             }
         }
@@ -353,8 +493,12 @@ pub fn validate_and_render(doc: &RhythmGrammarV2) -> Result<RenderedGrammarV2, V
                 || format!("timeField '{}'.spanTuplet.spanBeats", tf.id),
                 &mut errs,
             );
-            if st.span_beats.num() <= 0 || st.count < 2 {
-                errs.push(format!("timeField '{}' invalid spanTuplet {st:?}", tf.id));
+            if st.span_beats.num() <= 0 || !(2..=MAX_L2_DIVISIONS).contains(&st.count) {
+                errs.push(format!(
+                    "timeField '{}' invalid spanTuplet {st:?} (count must be in 2..={MAX_L2_DIVISIONS})",
+                    tf.id
+                ));
+                can_render = false;
             }
         }
     }
@@ -370,6 +514,7 @@ pub fn validate_and_render(doc: &RhythmGrammarV2) -> Result<RenderedGrammarV2, V
                 "motif '{mid}' invalid lengthQ={} or leadInQ={}",
                 md.length_q, md.lead_in_q
             ));
+            can_render = false;
         }
         for (e_idx, me) in md.events.iter().enumerate() {
             check_bounded_q(
@@ -389,7 +534,7 @@ pub fn validate_and_render(doc: &RhythmGrammarV2) -> Result<RenderedGrammarV2, V
                     "motif '{mid}'.events[{e_idx}] articulation 'mute' is valid on SparseRhythmEvent only"
                 ));
             }
-            if me.offset_us.abs() > MAX_EVENT_OFFSET_US {
+            if me.offset_us.unsigned_abs() > (MAX_EVENT_OFFSET_US as u64) {
                 errs.push(format!(
                     "motif '{mid}'.events[{e_idx}].offsetUs={} exceeds +-{MAX_EVENT_OFFSET_US} us",
                     me.offset_us
@@ -475,7 +620,7 @@ pub fn validate_and_render(doc: &RhythmGrammarV2) -> Result<RenderedGrammarV2, V
                 &mut errs,
             );
         }
-        if sev.offset_us.abs() > MAX_EVENT_OFFSET_US {
+        if sev.offset_us.unsigned_abs() > (MAX_EVENT_OFFSET_US as u64) {
             errs.push(format!(
                 "sparseEvent '{}'.offsetUs={} exceeds +-{MAX_EVENT_OFFSET_US} us",
                 sev.id, sev.offset_us
@@ -508,7 +653,10 @@ pub fn validate_and_render(doc: &RhythmGrammarV2) -> Result<RenderedGrammarV2, V
         }
     }
     for ub in &doc.point_locks.unbeats {
-        if !(0 <= ub.at_us && ub.at_us <= dur) || ub.hard_radius_us < 0 {
+        if !(0 <= ub.at_us && ub.at_us <= dur)
+            || ub.hard_radius_us < 0
+            || ub.hard_radius_us > JS_MAX_SAFE_INT
+        {
             errs.push(format!(
                 "Unbeat '{}' invalid atUs={} or hardRadiusUs={}",
                 ub.unbeat_id, ub.at_us, ub.hard_radius_us
@@ -541,13 +689,13 @@ pub fn validate_and_render(doc: &RhythmGrammarV2) -> Result<RenderedGrammarV2, V
     for pair in rend.beats.windows(2) {
         let a = &pair[0];
         let b = &pair[1];
-        let gap = b.at_us - a.at_us - a.hold_us;
+        let gap = i128::from(b.at_us) - i128::from(a.at_us) - i128::from(a.hold_us);
         if b.at_us <= a.at_us || gap <= 0 {
             errs.push(format!(
                 "Non-positive beat spacing {}..{}",
                 a.at_us, b.at_us
             ));
-        } else if gap < MIN_CROSS_KEEP_BEAT_SPACING_US {
+        } else if gap < i128::from(MIN_CROSS_KEEP_BEAT_SPACING_US) {
             errs.push(format!(
                 "Beat spacing {gap} us between {} and {} below minimum {MIN_CROSS_KEEP_BEAT_SPACING_US} us",
                 a.at_us, b.at_us
@@ -556,8 +704,9 @@ pub fn validate_and_render(doc: &RhythmGrammarV2) -> Result<RenderedGrammarV2, V
         if !a.is_standalone
             && !b.is_standalone
             && a.epoch_id == b.epoch_id
-            && b.q == a.q + 1
-            && !(MIN_UNFOLDED_PERIOD_US - 15..=MAX_UNFOLDED_PERIOD_US + 15).contains(&gap)
+            && a.q.checked_add(1) == Some(b.q)
+            && !(i128::from(MIN_UNFOLDED_PERIOD_US - 15)..=i128::from(MAX_UNFOLDED_PERIOD_US + 15))
+                .contains(&gap)
         {
             errs.push(format!(
                 "pulse_epoch '{}' per-beat active period {gap} us outside [{MIN_UNFOLDED_PERIOD_US}, {MAX_UNFOLDED_PERIOD_US}]",
@@ -580,7 +729,9 @@ pub fn validate_and_render(doc: &RhythmGrammarV2) -> Result<RenderedGrammarV2, V
     for ub in &doc.point_locks.unbeats {
         if ub.hard_radius_us > 0 {
             for b in &rend.beats {
-                if (b.at_us - ub.at_us).abs() < ub.hard_radius_us {
+                if (i128::from(b.at_us) - i128::from(ub.at_us)).abs()
+                    < i128::from(ub.hard_radius_us)
+                {
                     errs.push(format!("Unbeat {} violated", ub.unbeat_id));
                 }
             }
@@ -688,7 +839,14 @@ pub fn check_invariants(
         let beats_shifted: Vec<_> = sr
             .beats
             .iter()
-            .map(|b| (b.at_us - delta, b.hold_us, b.downbeat, b.realization))
+            .map(|b| {
+                (
+                    b.at_us.saturating_sub(delta),
+                    b.hold_us,
+                    b.downbeat,
+                    b.realization,
+                )
+            })
             .collect();
         let beats_orig: Vec<_> = ar
             .beats
@@ -705,7 +863,7 @@ pub fn check_invariants(
         let brk_shifted: Vec<_> = sr
             .break_ranges_us
             .iter()
-            .map(|&(a, b)| (a - delta, b - delta))
+            .map(|&(a, b)| (a.saturating_sub(delta), b.saturating_sub(delta)))
             .collect();
         if brk_shifted != ar.break_ranges_us {
             violations.push(InvariantViolation {
@@ -719,7 +877,7 @@ pub fn check_invariants(
             .iter()
             .map(|e| {
                 (
-                    e.at_us - delta,
+                    e.at_us.saturating_sub(delta),
                     &e.kind,
                     e.layer,
                     e.salience,
