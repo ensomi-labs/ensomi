@@ -1,14 +1,14 @@
-# Rhythm Analysis Principles, Priors & Evaluation Contract
+# Rhythm Analysis Principles, Priors & Multi-Layer Epistemic Evaluation
 
 ## 1. Audience & Legibility Standard
 
-Ensomi's fine-grained rhythm representation must be practically useful to professional musicians, producers, and arrangers. A rhythm analysis output must be something a trained musician can read, hear, perceive, and understand—exposing the track's actual metrical frame, groove feel, phrase structure, variations, and driving sound sources rather than an opaque cloud of isolated onset timestamps.
+Ensomi's fine-grained rhythm representation must be practically useful to professional musicians, producers, and arrangers. A rhythm analysis output must be something a trained musician can read, hear, perceive, and understand—exposing the track's actual metrical frame, groove feel, phrase structure, variations, and rhythm-contributing sound classes rather than an opaque cloud of isolated onset timestamps.
 
 ## 2. Raw-Music-Only Empirical Grounding
 
 All rhythm modeling, corpus analysis, prior discovery, IR primitive design, and evaluation rely strictly on **raw music audio** and **human ear-verified musical ground truth** on real recordings.
 
-- Game-chart files (such as `.osu` Mania, Taiko, or Standard hit objects and gameplay patterning) must never be used as data or evidence for musical rhythm distributions, variation primitives, or sound-source attribution.
+- Game-chart files (such as `.osu` Mania, Taiko, or Standard hit objects and gameplay patterning) must never be used as data or evidence for musical rhythm distributions, variation primitives, or sound-class attribution.
 
 ## 3. Real-World Musical & DAW Production Priors
 
@@ -17,20 +17,45 @@ Both the rhythm IR and inference/learning models exploit two structural priors f
 1. **Music genre rhythm distributions:** Real tracks draw from structured metrical hierarchies, syncopation and cross-barline anticipation patterns, local swing and tuplet continuity, odd-meter syntax, and phrase-level turnaround asymmetry (for example, bar-4/beat-4 fills inside repeating 4-bar phrases).
 2. **DAW production workflows:** Real arrangements are built from song-specific tracks, stems, and clips—duplicating 1–2 bar loops, applying sparse tail edits or fills, adding or dropping vertical layers across sections (build-ups, choruses, breakdowns), and applying per-track or per-clip groove/swing settings (allowing straight and swung stems to coexist inside the same beat).
 
-Rhythm stem attribution operates open-vocabulary on song-local sound sources and adapts during single-song inference from the audio, current solver state, and human-in-the-loop (HITL) hints.
+### Rhythm-Contributing Sound Identification (Not Audio Stem Reconstruction)
 
-## 4. What Defines a Good Rhythm Representation (Evaluation Contract)
+The objective of rhythmic source modeling is **identifying distinct sounds that contribute to the rhythm and grouping their occurrences by equivalence or similarity**—not reconstructing master-grade isolated audio waveforms.
 
-Pointwise timestamp precision alone is an invalid primary metric: a system can place every emitted beat on a real drum hit while dropping half the audible groove or marking homologous phrases inconsistently. Evaluation must jointly measure four axes:
+- Sound classes are song-local and open-vocabulary, adapting during single-song inference from the audio, current solver state, and human-in-the-loop (HITL) hints.
+- Separating or grouping rhythm-contributing sounds in dense polyphonic mixes is genuinely hard: a single human click will often not recover every occurrence of a sound across a song. The system must accept and effectively consume **multiple incremental hints** (positive examples, negative corrections, equivalence/separation cues) rather than assuming one-shot extraction.
 
-1. **Acoustic grounding (timestamp precision):** Emitted beats and micro-events align with audible attacks (or musically justified virtual beats and rests).
-2. **Cross-phrase recall consistency:** Rhythmically homologous passages within a song produce homologous structure, without arbitrary missed hits or inconsistent accent flips across repeating bars.
-3. **Stem attribution completeness and separability:** Each rhythmic event is attributed to its driving song-local stem/source as completely and cleanly as the audio supports, including simultaneous multi-source hits.
-4. **Canonical structural fidelity:** Each musical transformation maps to one canonical IR form, capturing repetition, variation, and combination compactly while remaining legible to musicians.
+## 4. Multi-Layer Epistemic Evaluation Contract
 
-## 5. Ground-Truth Provenance & Model Listening Auditability
+Pointwise timestamp precision alone is an invalid primary metric: emitted beats can land on real drum hits while recall across homologous phrases is inconsistent and entire grooves or sound classes are missed. Evaluation is **multi-layered**, operates at an **epistemic / meta level** (formalizing in code only where formalization does not distort the target), and **co-evolves across every layer** as the project matures. Lower-layer proxies never override higher-layer constraints.
 
-Ground-truth quality caps every downstream solver and training decision:
+### Layer 0 — Epistemic Provenance & Data Validity (Precondition)
 
-- **Mandatory GT provenance:** Every GT artifact must declare `ir_version`, `author_type` (`human` or `agent`), `author_model`, `listen_skill_version` (or authoring pipeline commit), `verification_status` (`human_accepted`, `human_rejected`, or `unverified_agent_draft`), and its human audit citation when verified. Unverified, rejected, or stale-version agent drafts must never silently act as accepted ground truth.
-- **Human-feedback-only model listening profiles:** Auditory strengths and failure modes of listening models are recorded in a dedicated log updated exclusively from human ear feedback—never from agent self-evaluation or proxy scores.
+Before trusting any score or ground truth:
+- **Raw-music-only gate:** Zero game-chart proxies in musical claims or GT.
+- **Mandatory GT provenance:** Every GT artifact declares `ir_version`, `author_type` (`human | agent`), `author_model`, `listen_skill_version` (or pipeline commit), `verification_status` (`human_accepted | human_rejected | unverified_agent_draft`), and its human audit reference when verified. Unverified, rejected, or stale-version agent drafts must never act as accepted GT.
+- **Setup-conditioned error reference check:** Cross-check against the human-feedback-only listening error reference library for known failure modes under comparable `(model, reasoning effort, prompt/skill, IR)` setups—treating them as targeted audit risks, never permanent impossibility claims.
+- **Statistical hygiene:** Strict blind holdout isolation, explicit denominators, paired `±SE`, and null controls.
+
+### Layer 1 — Acoustic Grounding & Song-Wide `Belief + Confidence`
+
+- **Timestamp precision:** Emitted beats and micro-events align with audible attacks (or musically justified virtual beats/rests).
+- **Song-wide `Belief + Confidence` & residual awareness:** Rather than assuming binary "energy > threshold = missed beat" rules (real audio contains non-rhythmic vocals, pads, and reverb), the system maintains calibrated belief and confidence across the full song—tracking where the representation explains rhythmic evidence cleanly versus where recurring unexplained structure (such as missing swing pockets or triplet passages) remains uncertain.
+- **Absence and rest fidelity:** Silence, breaks, and dropped stems in breakdowns do not inherit phantom hits from repeating templates.
+
+### Layer 2 — Structural Coherence, Sound-Class Grouping & Musician Legibility
+
+- **Cross-phrase recall consistency:** Rhythmically homologous passages across a song yield homologous structure, without arbitrary dropped hits or inconsistent accent flips.
+- **Rhythm-contributing sound identification and grouping:** Distinct rhythm-carrying sounds are identified and grouped consistently across the song (including simultaneous multi-source hits), as completely as the mix and accumulated hints support.
+- **Canonical structural fidelity:** One musical transformation maps to one canonical IR form, aligned with real genre and DAW workflow priors rather than mechanical on-beat stamping.
+- **Musician legibility (epistemic criterion):** Trained musicians inspecting the structure and auditioning multi-timbre/per-source clicks can directly perceive, verify, and use the output.
+
+### Layer 3 — HITL Convergence & Interactive Epistemic Constraints
+
+- **Finite-step full-song convergence (primary HITL goal):** A human reaches the final, accepted, full-song fine-grained rhythm structure within a small, bounded number of interaction steps.
+- **Effective multi-hint consumption:** Because one click rarely isolates an entire polyphonic sound class, each additional hint (positive, negative, grouping, or refinement) must measurably reduce ambiguity and improve full-song grouping and structural recall (beating shuffled-hint / shuffled-slot nulls) without forgetting earlier confirmed hints.
+- **Epistemic locks, locality, and honest ambiguity:** `Keep` and `FreePin` hold `0 µs` invariance; `undo`/`retract` leave `0` residue; bounded-scope edits (`C5`) do not destabilize untouched sections; syncopated `observe` taps are not forced onto integer beats; rejected readings (`Tabu`) do not return; genuine perceptual ambiguity remains visible via `OfferGroup` within interactive latency budgets.
+
+### Layer 4 — Human Ear Authority & Co-Evolving Meta-Feedback
+
+- **Final ground truth:** The human ear (via `/tempo` and zero-phase `1.0×` / `0.5×` multi-timbre or per-source audition on high-risk slices) is the sovereign authority on musical truth.
+- **Closed meta-evolution loop:** Every human audit updates GT `verification_status`, updates or prunes the line-capped listening error reference library (human feedback only), and feeds back into Layers 0–3 whenever the human catches a defect that lower layers missed.
