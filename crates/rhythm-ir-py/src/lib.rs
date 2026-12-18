@@ -12,7 +12,8 @@ use rhythm_ir_core::{
     derive_composite_grooves as core_derive_composite_grooves,
     derive_variation_graph as core_derive_variation_graph, lint_gt_l2 as core_lint_gt_l2,
     migrate_v1_to_v2 as core_migrate_v1_to_v2,
-    project_audition_clicks as core_project_audition_clicks, render as core_render,
+    project_audition_clicks as core_project_audition_clicks,
+    relabel_sound_id as core_relabel_sound_id, render as core_render,
     render_unchecked as core_render_unchecked, reopen_keep as core_reopen_keep,
     seed_base_from_keep as core_seed_base_from_keep, shift_ir as core_shift_ir,
     splice_c5_patch_unchecked, validate as core_validate, validate_cnf as core_validate_cnf,
@@ -219,6 +220,12 @@ fn derive_variation_graph(doc_json: &str) -> PyResult<String> {
         .map_err(|e| py_err(e.to_string()))
 }
 
+#[pyfunction]
+fn relabel_sound_id(doc_json: &str, from_id: &str, to_id: &str) -> PyResult<String> {
+    let next = core_relabel_sound_id(&parse_doc(doc_json)?, from_id, to_id).map_err(py_err)?;
+    serde_json::to_string(&next).map_err(|e| py_err(e.to_string()))
+}
+
 #[pymodule]
 fn ensomi_rhythm_ir(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(validate, m)?)?;
@@ -229,6 +236,7 @@ fn ensomi_rhythm_ir(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(seed_base_from_keep, m)?)?;
     m.add_function(wrap_pyfunction!(splice_c5_patch, m)?)?;
     m.add_function(wrap_pyfunction!(shift_ir, m)?)?;
+    m.add_function(wrap_pyfunction!(relabel_sound_id, m)?)?;
     m.add_function(wrap_pyfunction!(check_invariants, m)?)?;
     m.add_function(wrap_pyfunction!(canonical_signature, m)?)?;
     m.add_function(wrap_pyfunction!(project_audition_clicks, m)?)?;

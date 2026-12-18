@@ -22,7 +22,7 @@ pub use curve::{
     effective_swing, eval_epoch_segs_us, eval_segment_us, exact_hermite_deriv_bounds, pchip_slopes,
     swing_warp_frac, time_to_q_bounds_on_segs,
 };
-pub use derive::{canonicalize_l2, derive_composite_grooves, derive_variation_graph, validate_cnf};
+pub use derive::{derive_composite_grooves, derive_variation_graph, validate_cnf};
 pub use migrate::{migrate_v1_to_v2, migrate_v1_value_to_v2};
 pub use overlay::{
     apply_keep_unchecked, relabel_sound_id, reopen_keep, seed_base_from_keep, shift_ir,

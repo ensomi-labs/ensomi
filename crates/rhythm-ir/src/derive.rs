@@ -1,36 +1,40 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Ensomi Labs
 
-//! Pure deterministic derived groove & variation views (`D1 = A`, `D2 = A`), Canonical Normal Form
-//! validator (`validate_cnf`), and deterministic L2 canonicalizer (`canonicalize_l2`) closing
-//! Track C Tier-I findings `F01`–`F08`.
+//! Pure deterministic derived groove & variation views (`D1 = A`, `D2 = A`) and Canonical Normal
+//! Form validator (`validate_cnf`) backed by a single overlay-aware, epoch-clamped L2 projection.
 
 use crate::curve::{
-    active_epoch_q_bounds, active_swing, build_swing_index, compute_epoch_segments,
-    effective_swing, swing_warp_frac,
+    active_swing, build_swing_index, effective_swing, is_pow2, time_to_q_bounds_on_segs,
 };
-use crate::rational::{Frac128, MAX_Q_DEN, Rational, gcd_u128};
+use crate::rational::{Frac128, MAX_Q_DEN, Rational, frac_rem_euclid, gcd_u128, rat_rem_euclid};
+use crate::render::{
+    EffectiveTimeline, build_effective_timeline, clamped_motif_cycles, eval_q_with_beat_overlays,
+    owner_index, render_unchecked,
+};
 use crate::sha256::sha256_hex16;
 use crate::types::{
-    Articulation, CompositeGroove, CompositeGrooveMember, Junction, MotifDef, MotifEvent,
-    MotifInstance, MotifVariationNode, PulseEpoch, RhythmGrammarDoc, Salience,
-    SparseCycleVariation, SparseRhythmEvent, SwingPolicy, TimelineElement, VariationEdge,
-    VariationGraph, VoiceLayer,
+    Articulation, BadgeKind, CompositeGroove, CompositeGrooveMember, EpochGauge, KeepLayer,
+    MotifDef, MotifInstance, MotifVariationNode, RhythmGrammarDoc, Salience, SparseCycleVariation,
+    SparseRhythmEvent, SwingPolicy, VariationEdge, VariationGraph, VoiceLayer,
 };
 use crate::validate::validate;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 type StructSlot = (Salience, Articulation, Option<Rational>);
 type StructMap = BTreeMap<Rational, StructSlot>;
-type EpochRow<'a> = (&'a PulseEpoch, Rational, Rational, Rational, bool);
+type StreamKey = (String, String);
+type SliceRow = (MotifInstance, VoiceLayer);
+type ReuseEntry = (BTreeMap<String, i64>, i64, i64, (usize, Rational));
+type SpIndex = HashMap<StreamKey, BTreeMap<Rational, Vec<(String, Articulation, StructSlot)>>>;
+type CycTurnMap = BTreeMap<i64, (Rational, Rational, Vec<(Rational, String)>)>;
+type RealizedSig = (Salience, Articulation, Option<Rational>, SwingPolicy);
+type RealizedRow<'a> = (RealizedSig, u64, i64, bool, Option<&'a str>, bool);
+type BarStatMap<'a> =
+    BTreeMap<(String, Rational, StructMap), (usize, bool, HashMap<Option<&'a str>, usize>)>;
 
-fn frac_rem_euclid(a: Frac128, m: Frac128) -> Frac128 {
-    a - m * Frac128::from_int((a / m).floor_i64())
-}
-
-fn rat_rem_euclid(a: Rational, m: Rational) -> Rational {
-    Rational::from_frac_bounded(frac_rem_euclid(a.to_frac128(), m.to_frac128()))
-        .unwrap_or(Rational::ZERO)
+macro_rules! cnf_err {
+    ($errs:expr, $($arg:tt)*) => { $errs.push(format!($($arg)*)) };
 }
 
 fn lcm_frac(a: Frac128, b: Frac128) -> Frac128 {
@@ -44,47 +48,25 @@ fn lcm_frac(a: Frac128, b: Frac128) -> Frac128 {
     )
 }
 
-const fn is_pow2_i128(d: i128) -> bool {
-    d > 0 && (d & (d - 1)) == 0
-}
-
-fn epoch_bar_q(ep: &PulseEpoch) -> Rational {
-    ep.gauge.meter.map_or(Rational::from_int(4), |m| {
+fn gauge_bar_q(g: &EpochGauge) -> Rational {
+    g.meter.map_or(Rational::from_int(4), |m| {
         Rational::from_int(m.numerator.max(1))
     })
 }
 
-fn epoch_table(doc: &RhythmGrammarDoc) -> (Vec<String>, HashMap<String, EpochRow<'_>>) {
-    let (mut order, mut map, mut prev_end) = (Vec::new(), HashMap::new(), None);
-    for el in &doc.base_timeline {
-        if let TimelineElement::PulseEpoch(ep) = el {
-            let (q_min, q_max) = active_epoch_q_bounds(ep, &compute_epoch_segments(ep));
-            let cont =
-                ep.junction_from_prev == Junction::Continuous && prev_end == Some(ep.range_us.0);
-            order.push(ep.id.clone());
-            map.insert(ep.id.clone(), (ep, q_min, q_max, epoch_bar_q(ep), cont));
-            prev_end = Some(ep.range_us.1);
-        } else {
-            prev_end = None;
-        }
-    }
-    (order, map)
-}
-
-fn resolve_doc_layer(
-    doc: &RhythmGrammarDoc,
-    explicit: VoiceLayer,
-    sid: Option<&str>,
-) -> VoiceLayer {
-    sid.and_then(|s| doc.base_l2.sources.get(s))
-        .map_or(explicit, |src| src.role_layer)
-}
-
-fn sound_bucket_key(sid: Option<&str>, layer: VoiceLayer) -> String {
+fn sound_key(sid: Option<&str>, layer: VoiceLayer) -> String {
     sid.map_or_else(
         || format!("__unattributed_{}__", layer.as_str()),
         str::to_string,
     )
+}
+
+fn doc_sound_key(doc: &RhythmGrammarDoc, layer: VoiceLayer, sid: Option<&str>) -> String {
+    sound_key(sid, doc.base_l2.resolve_layer(layer, sid))
+}
+
+fn rel_dq(res_q: Option<Rational>, q: Rational) -> Option<Rational> {
+    res_q.and_then(|r| Rational::from_frac_bounded(r.to_frac128() - q.to_frac128()).ok())
 }
 
 fn motif_struct_slots(md: &MotifDef) -> StructMap {
@@ -92,27 +74,14 @@ fn motif_struct_slots(md: &MotifDef) -> StructMap {
     if md.length_q.num() > 0 {
         for me in &md.events {
             if me.articulation != Articulation::Rest || me.dq.is_integer() {
-                let rel = me.resolves_dq.and_then(|r| {
-                    Rational::from_frac_bounded(r.to_frac128() - me.dq.to_frac128()).ok()
-                });
                 map.insert(
                     rat_rem_euclid(me.dq, md.length_q),
-                    (me.salience, me.articulation, rel),
+                    (me.salience, me.articulation, rel_dq(me.resolves_dq, me.dq)),
                 );
             }
         }
     }
     map
-}
-
-fn combine_2bar_slots(b0: &StructMap, b1: &StructMap, bf: Frac128) -> StructMap {
-    let mut out = b0.clone();
-    for (&dq, &sig) in b1 {
-        if let Ok(dq2) = Rational::from_frac_bounded(dq.to_frac128() + bf) {
-            out.insert(dq2, sig);
-        }
-    }
-    out
 }
 
 fn expand_slots_to(slots: &StructMap, from_len: Rational, to_len: Rational) -> Option<StructMap> {
@@ -158,206 +127,329 @@ fn struct_diff(from: &StructMap, to: &StructMap) -> (Vec<Rational>, Vec<Rational
     (added, removed, modified)
 }
 
-fn delta_struct_count(a: &StructMap, b: &StructMap) -> usize {
-    let (ad, rm, md) = struct_diff(a, b);
-    ad.len() + rm.len() + md.len()
-}
-
-fn is_aperiodic_slots(length_q: Rational, bar_q: Option<Rational>, slots: &StructMap) -> bool {
-    if slots.is_empty() || length_q.num() <= 0 {
+fn is_aperiodic_slots(length_q: Rational, slots: &StructMap) -> bool {
+    let m = slots.len();
+    if m < 2 || length_q.num() <= 0 {
         return true;
     }
     let len_f = length_q.to_frac128();
-    let min_step = match bar_q {
-        Some(bq) if (bq.to_frac128() / len_f).den == 1 || (len_f / bq.to_frac128()).den == 1 => {
-            bq.to_frac128()
-        }
-        _ => Frac128::ONE.min(len_f),
-    };
-    for k in 2..=32i64 {
-        let step_f = len_f / Frac128::from_int(k);
-        if step_f >= min_step && step_f.den <= i128::from(MAX_Q_DEN) {
-            let shifted: StructMap = slots
-                .iter()
-                .filter_map(|(&dq, &sig)| {
-                    Some((
-                        Rational::from_frac_bounded(frac_rem_euclid(
-                            dq.to_frac128() + step_f,
-                            len_f,
-                        ))
-                        .ok()?,
-                        sig,
-                    ))
-                })
-                .collect();
-            if shifted.len() == slots.len() && &shifted == slots {
-                return false;
+    !(2..=m).filter(|k| m.is_multiple_of(*k)).any(|k| {
+        let step = len_f / Frac128::from_int(k as i64);
+        step.den <= i128::from(MAX_Q_DEN)
+            && slots.iter().all(|(&dq, sig)| {
+                Rational::from_frac_bounded(frac_rem_euclid(dq.to_frac128() + step, len_f))
+                    .ok()
+                    .and_then(|ndq| slots.get(&ndq))
+                    == Some(sig)
+            })
+    })
+}
+
+fn bad_swing_pol(
+    doc: &RhythmGrammarDoc,
+    sw_by_ep: &HashMap<String, Vec<(usize, crate::types::TimeFieldSpan)>>,
+    eid: &str,
+    qa: Rational,
+    qb: Rational,
+    pol: SwingPolicy,
+) -> Option<&'static str> {
+    let half_q = Rational::new_raw(1, 2).expect("1/2");
+    match pol {
+        SwingPolicy::Inherit => None,
+        SwingPolicy::Override(sw) if sw.ratio == half_q => Some("Override(50%)"),
+        SwingPolicy::Straight | SwingPolicy::Override(_) => {
+            let mut pts = vec![qa];
+            for tf in doc.base_l2.time_fields.iter().filter(|t| t.epoch_id == eid) {
+                pts.extend(
+                    [tf.q_start, tf.q_end]
+                        .into_iter()
+                        .filter(|&b| qa < b && b < qb),
+                );
+            }
+            if matches!(pol, SwingPolicy::Straight)
+                && pts
+                    .iter()
+                    .all(|&q| active_swing(sw_by_ep, eid, q).is_none_or(|s| s.ratio == half_q))
+            {
+                Some("redundant Straight")
+            } else if let SwingPolicy::Override(sw) = pol
+                && pts
+                    .iter()
+                    .all(|&q| active_swing(sw_by_ep, eid, q) == Some(sw))
+            {
+                Some("Override matches active swing")
+            } else {
+                None
             }
         }
     }
-    true
+}
+
+struct ActiveL2View<'a> {
+    tl: EffectiveTimeline<'a>,
+    epoch_order: Vec<String>,
+    epoch_ord: HashMap<String, usize>,
+    slices: Vec<SliceRow>,
+    sp_index: SpIndex,
+}
+
+impl<'a> ActiveL2View<'a> {
+    fn build(doc: &'a RhythmGrammarDoc) -> Self {
+        let tl = build_effective_timeline(doc);
+        let mut ep_rows: Vec<_> = tl
+            .eff_map
+            .iter()
+            .map(|(k, v)| (v.range_us, k.clone()))
+            .collect();
+        ep_rows.sort();
+        let epoch_order: Vec<String> = ep_rows.into_iter().map(|(_, k)| k).collect();
+        let epoch_ord = epoch_order
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (k.clone(), i))
+            .collect();
+        let (mut slices, mut sp_index) = (Vec::new(), SpIndex::new());
+        let mut add_sp = |sk: StreamKey, q: Rational, id: &str, sig: StructSlot| {
+            sp_index.entry(sk).or_default().entry(q).or_default().push((
+                id.to_string(),
+                sig.1,
+                sig,
+            ));
+        };
+
+        let rend = render_unchecked(doc);
+        let cuts: BTreeSet<i64> = tl
+            .all_beats_wins
+            .iter()
+            .chain(&tl.all_micro_wins)
+            .filter(|w| !w.is_empty())
+            .flat_map(|w| [w.start_us, w.end_us.saturating_add(1)])
+            .collect();
+        for b in rend.l2_badges.iter().filter(|b| b.kind == BadgeKind::Motif) {
+            let Some(mid) = b.tags.iter().find_map(|t| t.strip_prefix("Motif:")) else {
+                continue;
+            };
+            let (Some(md), Some(eff)) = (doc.base_l2.motifs.get(mid), tl.eff_map.get(&b.epoch_id))
+            else {
+                continue;
+            };
+            if md.length_q.num() <= 0 {
+                continue;
+            }
+            let orig = doc.base_l2.instances.iter().find(|i| {
+                (&i.id, &i.epoch_id, i.motif_id.as_str(), &i.sound_id)
+                    == (&b.source_id, &b.epoch_id, mid, &b.sound_id)
+            });
+            let hi_cap = eff.range_us.1.saturating_add(i64::from(eff.end_inclusive));
+            let qa = if b.range_us.0 <= eff.range_us.0 {
+                eff.q_min
+            } else if let Some(oi) = orig.filter(|_| !cuts.contains(&b.range_us.0)) {
+                oi.q_start
+            } else {
+                time_to_q_bounds_on_segs(&eff.gauge, &eff.segs, b.range_us.0).0
+            };
+            let qb = if b.range_us.1 >= hi_cap {
+                eff.q_max
+            } else if let Some(oi) = orig.filter(|_| !cuts.contains(&b.range_us.1)) {
+                oi.q_end
+            } else {
+                time_to_q_bounds_on_segs(&eff.gauge, &eff.segs, b.range_us.1).1
+            };
+            let (q_lo, q_hi) = orig.map_or((eff.q_min, eff.q_max), |i| {
+                (i.q_start.max(eff.q_min), i.q_end.min(eff.q_max))
+            });
+            let (qa, qb) = (qa.max(q_lo), qb.min(q_hi));
+            if qa < qb {
+                let pol = orig
+                    .map(|i| i.swing_policy)
+                    .or_else(|| {
+                        rend.rhythm_events
+                            .iter()
+                            .find(|e| e.source_id == b.source_id)
+                            .map(|e| e.swing_policy)
+                    })
+                    .unwrap_or(SwingPolicy::Inherit);
+                let layer = b.layer.unwrap_or_else(|| {
+                    doc.base_l2
+                        .resolve_layer(VoiceLayer::Pulse, b.sound_id.as_deref())
+                });
+                slices.push((
+                    MotifInstance {
+                        id: b.source_id.clone(),
+                        epoch_id: b.epoch_id.clone(),
+                        motif_id: mid.to_string(),
+                        sound_id: b.sound_id.clone(),
+                        layer,
+                        q_start: qa,
+                        q_end: qb,
+                        q_origin: orig.map_or(qa, |oi| oi.q_origin),
+                        swing_policy: pol,
+                    },
+                    layer,
+                ));
+            }
+        }
+        for e in rend
+            .rhythm_events
+            .iter()
+            .filter(|e| e.kind == "rhythm" && e.motif_id.is_none())
+        {
+            let sk = (
+                e.epoch_id.clone(),
+                sound_key(e.sound_id.as_deref(), e.layer),
+            );
+            add_sp(
+                sk,
+                e.q,
+                &e.source_id,
+                (e.salience, e.articulation, rel_dq(e.resolves_beat_q, e.q)),
+            );
+        }
+        let sw_idx = build_swing_index(&doc.base_l2.time_fields);
+        for s in doc
+            .base_l2
+            .sparse_events
+            .iter()
+            .filter(|s| s.articulation == Articulation::Mute)
+        {
+            let sw = effective_swing(&sw_idx, &s.epoch_id, s.q, s.swing_policy);
+            if let Some(t0) = eval_q_with_beat_overlays(
+                &s.epoch_id,
+                s.q,
+                tl.ep_map.get(&s.epoch_id).copied(),
+                tl.segs_map.get(&s.epoch_id).map_or(&[], Vec::as_slice),
+                &doc.overlays,
+                sw.as_ref(),
+                tl.dwell_map.get(&s.epoch_id).map_or(&[], Vec::as_slice),
+                s.q.is_integer(),
+            ) && owner_index(&doc.overlays, KeepLayer::Micro, t0).is_none()
+            {
+                let sk = (
+                    s.epoch_id.clone(),
+                    doc_sound_key(doc, s.layer, s.sound_id.as_deref()),
+                );
+                add_sp(
+                    sk,
+                    s.q,
+                    &s.id,
+                    (s.salience, s.articulation, rel_dq(s.resolves_beat_q, s.q)),
+                );
+            }
+        }
+        Self {
+            tl,
+            epoch_order,
+            epoch_ord,
+            slices,
+            sp_index,
+        }
+    }
+
+    fn ep_idx(&self, eid: &str) -> usize {
+        self.epoch_ord.get(eid).copied().unwrap_or(usize::MAX)
+    }
 }
 
 fn compute_motif_reuse(
     doc: &RhythmGrammarDoc,
-) -> BTreeMap<String, (BTreeMap<String, i64>, i64, i64, usize)> {
-    let mut span_by_m_s: BTreeMap<String, BTreeMap<String, Frac128>> = doc
+    view: &ActiveL2View<'_>,
+) -> BTreeMap<String, ReuseEntry> {
+    let mut spans: BTreeMap<String, BTreeMap<String, Frac128>> = doc
         .base_l2
         .motifs
         .keys()
         .map(|k| (k.clone(), BTreeMap::new()))
         .collect();
-    let mut first_ord: HashMap<String, usize> = HashMap::new();
-    for (idx, inst) in doc.base_l2.instances.iter().enumerate() {
-        if let Some(md) = doc.base_l2.motifs.get(&inst.motif_id)
-            && inst.q_end > inst.q_start
+    let mut first_pos: HashMap<String, (usize, Rational)> = HashMap::new();
+    for (s, layer) in &view.slices {
+        if let Some(md) = doc.base_l2.motifs.get(&s.motif_id)
+            && s.q_end > s.q_start
             && md.length_q.num() > 0
         {
-            first_ord.entry(inst.motif_id.clone()).or_insert(idx);
-            let sk = sound_bucket_key(
-                inst.sound_id.as_deref(),
-                resolve_doc_layer(doc, inst.layer, inst.sound_id.as_deref()),
-            );
-            let cyc =
-                (inst.q_end.to_frac128() - inst.q_start.to_frac128()) / md.length_q.to_frac128();
-            let e = span_by_m_s
-                .entry(inst.motif_id.clone())
+            let pos = (view.ep_idx(&s.epoch_id), s.q_start);
+            first_pos
+                .entry(s.motif_id.clone())
+                .and_modify(|c| *c = (*c).min(pos))
+                .or_insert(pos);
+            let cyc = (s.q_end.to_frac128() - s.q_start.to_frac128()) / md.length_q.to_frac128();
+            let e = spans
+                .entry(s.motif_id.clone())
                 .or_default()
-                .entry(sk)
+                .entry(sound_key(s.sound_id.as_deref(), *layer))
                 .or_insert(Frac128::ZERO);
             *e = *e + cyc;
         }
     }
-    span_by_m_s
+    spans
         .into_iter()
         .map(|(mid, by_s)| {
             let (mut counts, mut total, mut max_s) = (BTreeMap::new(), 0i64, 0i64);
             for (sk, sp) in by_s {
-                let c = sp.floor_i64();
+                let c = sp.num.div_euclid(sp.den).clamp(0, i128::from(i64::MAX)) as i64;
                 if c > 0 {
-                    total += c;
-                    max_s = max_s.max(c);
+                    (total, max_s) = (total.saturating_add(c), max_s.max(c));
                     counts.insert(sk, c);
                 }
             }
-            (
-                mid.clone(),
-                (
-                    counts,
-                    total,
-                    max_s,
-                    first_ord.get(&mid).copied().unwrap_or(usize::MAX),
-                ),
-            )
+            let ord = first_pos
+                .get(&mid)
+                .copied()
+                .unwrap_or((usize::MAX, Rational::ZERO));
+            (mid, (counts, total, max_s, ord))
         })
         .collect()
 }
 
-fn same_realized_ev(
-    a: (
-        Salience,
-        Articulation,
-        Option<Rational>,
-        Option<f64>,
-        i64,
-        SwingPolicy,
-    ),
-    b: (
-        Salience,
-        Articulation,
-        Option<Rational>,
-        Option<f64>,
-        i64,
-        SwingPolicy,
-    ),
-) -> bool {
-    (
-        a.0,
-        a.1,
-        a.2,
-        a.3.unwrap_or_else(|| a.0.default_weight()).to_bits(),
-        a.4,
-        a.5,
-    ) == (
-        b.0,
-        b.1,
-        b.2,
-        b.3.unwrap_or_else(|| b.0.default_weight()).to_bits(),
-        b.4,
-        b.5,
-    )
-}
-
 /// `D1 = A`: Pure derived query returning deterministic phase-locked co-occurring sound-class
-/// grooves across each `PulseEpoch` without mutating the persisted `C = 1` AST.
+/// grooves across active epochs (overlay-aware across `Keep(Beats)` and `Keep(Micro)`).
 pub fn derive_composite_grooves(doc: &RhythmGrammarDoc) -> Vec<CompositeGroove> {
+    let view = ActiveL2View::build(doc);
     let mut out = Vec::new();
-    for el in &doc.base_timeline {
-        let TimelineElement::PulseEpoch(ep) = el else {
+    for eid in &view.epoch_order {
+        let Some(eff) = view.tl.eff_map.get(eid) else {
             continue;
         };
-        let two_bar_f = epoch_bar_q(ep).to_frac128() * Frac128::from_int(2);
-        let mut buckets: BTreeMap<Rational, Vec<&MotifInstance>> = BTreeMap::new();
-        for inst in &doc.base_l2.instances {
-            if let Some(md) = doc.base_l2.motifs.get(&inst.motif_id)
-                && inst.epoch_id == ep.id
-                && inst.q_start < inst.q_end
-                && md.length_q.num() > 0
-            {
+        let two_bar_f = gauge_bar_q(&eff.gauge).to_frac128() * Frac128::from_int(2);
+        let mut buckets: BTreeMap<Rational, Vec<&SliceRow>> = BTreeMap::new();
+        for sl in view.slices.iter().filter(|(s, _)| &s.epoch_id == eid) {
+            if let Some(md) = doc.base_l2.motifs.get(&sl.0.motif_id) {
                 let key = if (two_bar_f / md.length_q.to_frac128()).den == 1 {
                     Rational::ZERO
                 } else {
                     md.length_q
                 };
-                buckets.entry(key).or_default().push(inst);
+                buckets.entry(key).or_default().push(sl);
             }
         }
         for insts in buckets.into_values().filter(|v| v.len() >= 2) {
             let cuts: Vec<Rational> = insts
                 .iter()
-                .flat_map(|i| [i.q_start, i.q_end])
+                .flat_map(|(i, _)| [i.q_start, i.q_end])
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect();
-            let mut spans: Vec<(Rational, Rational, Vec<&MotifInstance>)> = Vec::new();
+            let mut spans: Vec<(Rational, Rational, Vec<&SliceRow>)> = Vec::new();
             for win in cuts.windows(2) {
                 let (qa, qb) = (win[0], win[1]);
-                let mut active: Vec<&MotifInstance> = insts
+                let mut active: Vec<_> = insts
                     .iter()
                     .copied()
-                    .filter(|i| i.q_start <= qa && qb <= i.q_end)
+                    .filter(|(i, _)| i.q_start <= qa && qb <= i.q_end)
                     .collect();
-                active.sort_by(|a, b| {
-                    (
-                        a.sound_id.as_deref(),
-                        resolve_doc_layer(doc, a.layer, a.sound_id.as_deref()),
-                        &a.motif_id,
-                        &a.id,
-                    )
-                        .cmp(&(
-                            b.sound_id.as_deref(),
-                            resolve_doc_layer(doc, b.layer, b.sound_id.as_deref()),
-                            &b.motif_id,
-                            &b.id,
-                        ))
-                });
-                let n_streams = active
+                active.sort_by_key(|(a, l)| (a.sound_id.as_deref(), *l, &a.motif_id, &a.id));
+                if active
                     .iter()
-                    .map(|i| {
-                        (
-                            i.sound_id.as_deref(),
-                            resolve_doc_layer(doc, i.layer, i.sound_id.as_deref()),
-                        )
-                    })
+                    .map(|(i, l)| (i.sound_id.as_deref(), *l))
                     .collect::<BTreeSet<_>>()
-                    .len();
-                if n_streams < 2 {
+                    .len()
+                    < 2
+                {
                     continue;
                 }
                 if let Some(last) = spans.last_mut()
                     && last.1 == qa
                     && last.2.len() == active.len()
-                    && last.2.iter().zip(&active).all(|(x, y)| x.id == y.id)
+                    && last.2.iter().zip(&active).all(|(x, y)| x.0.id == y.0.id)
                 {
                     last.1 = qb;
                 } else {
@@ -367,43 +459,41 @@ pub fn derive_composite_grooves(doc: &RhythmGrammarDoc) -> Vec<CompositeGroove> 
             for (qa, qb, active) in spans {
                 let (mut lcm_f, mut members, mut sig_items) =
                     (Frac128::ZERO, Vec::new(), Vec::new());
-                for inst in active {
-                    let md = &doc.base_l2.motifs[&inst.motif_id];
+                for (s, layer) in active {
+                    let md = &doc.base_l2.motifs[&s.motif_id];
                     lcm_f = if lcm_f.num == 0 {
                         md.length_q.to_frac128()
                     } else {
                         lcm_frac(lcm_f, md.length_q.to_frac128())
                     };
-                    let layer = resolve_doc_layer(doc, inst.layer, inst.sound_id.as_deref());
                     let phase_q = rat_rem_euclid(
-                        Rational::from_frac_bounded(inst.q_origin.to_frac128() - qa.to_frac128())
+                        Rational::from_frac_bounded(s.q_origin.to_frac128() - qa.to_frac128())
                             .unwrap_or(Rational::ZERO),
                         md.length_q,
                     );
                     sig_items.push((
-                        inst.sound_id.as_deref(),
-                        layer,
-                        inst.motif_id.as_str(),
+                        s.sound_id.as_deref(),
+                        *layer,
+                        s.motif_id.as_str(),
                         phase_q,
-                        inst.swing_policy,
+                        s.swing_policy,
                     ));
                     members.push(CompositeGrooveMember {
-                        instance_id: inst.id.clone(),
-                        sound_id: inst.sound_id.clone(),
-                        layer,
-                        motif_id: inst.motif_id.clone(),
+                        instance_id: s.id.clone(),
+                        sound_id: s.sound_id.clone(),
+                        layer: *layer,
+                        motif_id: s.motif_id.clone(),
                         length_q: md.length_q,
                         phase_offset_q: phase_q,
-                        swing_policy: inst.swing_policy,
+                        swing_policy: s.swing_policy,
                     });
                 }
                 let cycle_length_q =
                     Rational::from_frac_bounded(lcm_f).unwrap_or(Rational::from_int(4));
-                let sig_bytes =
-                    serde_json::to_vec(&(cycle_length_q, &sig_items)).expect("serializes");
+                let sig = serde_json::to_vec(&(cycle_length_q, &sig_items)).expect("serializes");
                 out.push(CompositeGroove {
-                    groove_id: format!("g_{}", &sha256_hex16(&sig_bytes)[..12]),
-                    epoch_id: ep.id.clone(),
+                    groove_id: format!("g_{}", &sha256_hex16(&sig)[..12]),
+                    epoch_id: eid.clone(),
                     q_start: qa,
                     q_end: qb,
                     cycle_length_q,
@@ -412,13 +502,14 @@ pub fn derive_composite_grooves(doc: &RhythmGrammarDoc) -> Vec<CompositeGroove> 
             }
         }
     }
-    out.sort_by(|a, b| {
-        (&a.epoch_id, a.q_start, a.q_end, &a.groove_id).cmp(&(
-            &b.epoch_id,
-            b.q_start,
-            b.q_end,
-            &b.groove_id,
-        ))
+    out.sort_by_key(|a| {
+        (
+            view.ep_idx(&a.epoch_id),
+            a.epoch_id.clone(),
+            a.q_start,
+            a.q_end,
+            a.groove_id.clone(),
+        )
     });
     out
 }
@@ -426,7 +517,8 @@ pub fn derive_composite_grooves(doc: &RhythmGrammarDoc) -> Vec<CompositeGroove> 
 /// `D2 = A`: Pure derived query computing DAW variation relationships (`1 <= Δ_struct <= 3`)
 /// across flat recurring `MotifDef`s and 1-shot `SparseRhythmEvent` turnaround cycles.
 pub fn derive_variation_graph(doc: &RhythmGrammarDoc) -> VariationGraph {
-    let reuse_map = compute_motif_reuse(doc);
+    let view = ActiveL2View::build(doc);
+    let reuse_map = compute_motif_reuse(doc, &view);
     let slots_by_m: BTreeMap<String, StructMap> = doc
         .base_l2
         .motifs
@@ -495,31 +587,36 @@ pub fn derive_variation_graph(doc: &RhythmGrammarDoc) -> VariationGraph {
             }
         }
     }
-    edges.sort_by(|a, b| {
-        (a.delta_struct, &a.from_motif_id, &a.to_motif_id).cmp(&(
-            b.delta_struct,
-            &b.from_motif_id,
-            &b.to_motif_id,
-        ))
+    edges.sort_by_key(|a| {
+        (
+            a.delta_struct,
+            a.from_motif_id.clone(),
+            a.to_motif_id.clone(),
+        )
     });
 
     let mut sparse_turnarounds = Vec::new();
-    for inst in &doc.base_l2.instances {
-        let Some(md) = doc.base_l2.motifs.get(&inst.motif_id) else {
+    for (s, layer) in view.slices.iter().filter(|_| !view.sp_index.is_empty()) {
+        let Some(md) = doc.base_l2.motifs.get(&s.motif_id) else {
             continue;
         };
-        if md.length_q.num() <= 0 || inst.q_end <= inst.q_start {
+        let Some(sp_tree) = view
+            .sp_index
+            .get(&(s.epoch_id.clone(), sound_key(s.sound_id.as_deref(), *layer)))
+        else {
+            continue;
+        };
+        if md.length_q.num() <= 0 || s.q_end <= s.q_start {
             continue;
         }
-        let inst_layer = resolve_doc_layer(doc, inst.layer, inst.sound_id.as_deref());
         let (len_f, qo_f, m_slots) = (
             md.length_q.to_frac128(),
-            inst.q_origin.to_frac128(),
-            &slots_by_m[&inst.motif_id],
+            s.q_origin.to_frac128(),
+            &slots_by_m[&s.motif_id],
         );
-        for cyc in ((inst.q_start.to_frac128() - qo_f) / len_f).ceil_i64()
-            ..((inst.q_end.to_frac128() - qo_f) / len_f).floor_i64()
-        {
+        let mut by_cyc: CycTurnMap = BTreeMap::new();
+        for (&q, sevs) in sp_tree.range(s.q_start..s.q_end) {
+            let cyc = ((q.to_frac128() - qo_f) / len_f).floor_i64();
             let orig_f = qo_f + len_f * Frac128::from_int(cyc);
             let (Ok(c_qs), Ok(c_qe)) = (
                 Rational::from_frac_bounded(orig_f),
@@ -527,50 +624,56 @@ pub fn derive_variation_graph(doc: &RhythmGrammarDoc) -> VariationGraph {
             ) else {
                 continue;
             };
-            let sp_ids: Vec<String> = doc
-                .base_l2
-                .sparse_events
-                .iter()
-                .filter(|sev| {
-                    sev.epoch_id == inst.epoch_id
-                        && sev.sound_id == inst.sound_id
-                        && resolve_doc_layer(doc, sev.layer, sev.sound_id.as_deref()) == inst_layer
-                        && c_qs <= sev.q
-                        && sev.q < c_qe
-                })
-                .filter(|sev| {
-                    let dq = rat_rem_euclid(
-                        Rational::from_frac_bounded(sev.q.to_frac128() - orig_f)
-                            .unwrap_or(Rational::ZERO),
-                        md.length_q,
-                    );
-                    let rel = sev.resolves_beat_q.and_then(|r| {
-                        Rational::from_frac_bounded(r.to_frac128() - sev.q.to_frac128()).ok()
-                    });
-                    let base = m_slots.get(&dq).filter(|s| s.1 != Articulation::Rest);
-                    match sev.articulation {
-                        Articulation::Mute | Articulation::Rest => base.is_some(),
-                        Articulation::Hit | Articulation::Anticipate => {
-                            base != Some(&(sev.salience, sev.articulation, rel))
-                        }
-                    }
-                })
-                .map(|s| s.id.clone())
-                .collect();
-            if (1..=3).contains(&sp_ids.len()) {
+            if c_qs < s.q_start || c_qe > s.q_end {
+                continue;
+            }
+            let dq = rat_rem_euclid(
+                Rational::from_frac_bounded(q.to_frac128() - orig_f).unwrap_or(Rational::ZERO),
+                md.length_q,
+            );
+            let base = m_slots.get(&dq).filter(|b| b.1 != Articulation::Rest);
+            for (sid, art, sig) in sevs {
+                let differs = if matches!(art, Articulation::Mute | Articulation::Rest) {
+                    base.is_some()
+                } else {
+                    base != Some(sig)
+                };
+                if differs {
+                    by_cyc
+                        .entry(cyc)
+                        .or_insert_with(|| (c_qs, c_qe, Vec::new()))
+                        .2
+                        .push((q, sid.clone()));
+                }
+            }
+        }
+        for (_, (c_qs, c_qe, mut items)) in by_cyc {
+            items.sort();
+            if (1..=3).contains(&items.len()) {
                 sparse_turnarounds.push(SparseCycleVariation {
-                    instance_id: inst.id.clone(),
-                    epoch_id: inst.epoch_id.clone(),
-                    sound_id: inst.sound_id.clone(),
-                    motif_id: inst.motif_id.clone(),
+                    instance_id: s.id.clone(),
+                    epoch_id: s.epoch_id.clone(),
+                    sound_id: s.sound_id.clone(),
+                    motif_id: s.motif_id.clone(),
                     cycle_q_start: c_qs,
                     cycle_q_end: c_qe,
-                    delta_struct: sp_ids.len(),
-                    sparse_event_ids: sp_ids,
+                    delta_struct: items.len(),
+                    sparse_event_ids: items.into_iter().map(|(_, id)| id).collect(),
                 });
             }
         }
     }
+    sparse_turnarounds.sort_by_key(|a| {
+        (
+            view.ep_idx(&a.epoch_id),
+            a.epoch_id.clone(),
+            a.cycle_q_start,
+            a.cycle_q_end,
+            a.sound_id.clone(),
+            a.motif_id.clone(),
+            a.instance_id.clone(),
+        )
+    });
     VariationGraph {
         motifs,
         edges,
@@ -578,109 +681,171 @@ pub fn derive_variation_graph(doc: &RhythmGrammarDoc) -> VariationGraph {
     }
 }
 
-/// Validates Canonical Normal Form (`CNF-1'`–`CNF-8'`) uniqueness invariants (`F01`–`F08`).
+/// Validates Canonical Normal Form (`CNF-1'`–`CNF-8'`) structural uniqueness invariants (`F01`–`F08`).
+///
+/// Enforces 1-to-1 `MotifDef` body deduplication, non-orphanage, and lower-median `offset_us`
+/// centering (`CNF-4'`) modulo alpha-renaming of caller-chosen `motif_id` / emitter IDs, full
+/// sub-bar & multi-bar aperiodicity (`CNF-3.1`), `D2 = A` `reuse >= 2` bar promotion (`CNF-5.2`),
+/// `CNF-6c` non-redundant `SwingPolicy` across both `MotifInstance`s and `SparseRhythmEvent`s,
+/// and epoch-clamped `max_s >= 2` per-source reuse (`CNF-5.3`).
 pub fn validate_cnf(doc: &RhythmGrammarDoc) -> Vec<String> {
     let mut errs = validate(doc);
     if !errs.is_empty() {
         return errs;
     }
-    let (_, ep_info) = epoch_table(doc);
+    let view = ActiveL2View::build(doc);
     let slots_by_m: BTreeMap<String, StructMap> = doc
         .base_l2
         .motifs
         .iter()
         .map(|(k, md)| (k.clone(), motif_struct_slots(md)))
         .collect();
-    let reuse_map = compute_motif_reuse(doc);
+    let reuse_map = compute_motif_reuse(doc, &view);
 
-    let mut seen_bodies: HashMap<Vec<u8>, String> = HashMap::new();
+    let (mut seen_bodies, mut needs_neg) = (HashMap::new(), BTreeSet::new());
     for (mid, md) in &doc.base_l2.motifs {
-        let (_, total, max_s, ord) = &reuse_map[mid];
-        if *ord == usize::MAX || *total == 0 {
-            errs.push(format!("CNF-4: orphan motif '{mid}'"));
+        let (_, total, max_s, _) = &reuse_map[mid];
+        if *total == 0 {
+            cnf_err!(errs, "CNF-4: orphan motif '{mid}'");
         } else if *max_s < 2 {
-            errs.push(format!(
+            cnf_err!(
+                errs,
                 "CNF-5.3 F08: motif '{mid}' max_per_sound_cycles={max_s} < 2"
-            ));
+            );
+        }
+        let mut seen_dqs = BTreeSet::new();
+        for e in &md.events {
+            if !seen_dqs.insert(e.dq) {
+                cnf_err!(errs, "CNF-1.2: duplicate dq={} in motif '{mid}'", e.dq);
+            }
+            if e.dq < md.lead_in_q || e.dq >= md.length_q {
+                cnf_err!(errs, "CNF-3: motif '{mid}' event dq={} out of bounds", e.dq);
+            }
+            if e.dq.num() < 0
+                && (e.dq < md.lead_in_q
+                    || e.articulation != Articulation::Anticipate
+                    || e.resolves_dq != Some(Rational::ZERO))
+            {
+                cnf_err!(
+                    errs,
+                    "CNF-3.3 F03: motif '{mid}' invalid negative dq={}",
+                    e.dq
+                );
+            }
+        }
+        if md.lead_in_q.num() < 0 || md.events.iter().any(|e| e.dq.num() < 0) {
+            needs_neg.insert(mid.as_str());
         }
         let mut norm_evs = md.events.clone();
         norm_evs.sort_by_key(|a| (a.dq, a.articulation));
         let body = serde_json::to_vec(&(md.length_q, md.lead_in_q, norm_evs)).unwrap_or_default();
-        if let Some(prev_mid) = seen_bodies.insert(body, mid.clone()) {
-            errs.push(format!(
-                "CNF-4: duplicate motif body '{mid}' == '{prev_mid}'"
-            ));
+        if let Some(prev) = seen_bodies.insert(body, mid.as_str()) {
+            cnf_err!(errs, "CNF-4: duplicate motif body '{mid}' == '{prev}'");
         }
-        let ref_bq = doc
-            .base_l2
-            .instances
-            .iter()
-            .find(|i| &i.motif_id == mid)
-            .and_then(|i| ep_info.get(&i.epoch_id))
-            .map(|r| r.3);
-        if !is_aperiodic_slots(md.length_q, ref_bq, &slots_by_m[mid]) {
-            errs.push(format!(
+        if !is_aperiodic_slots(md.length_q, &slots_by_m[mid]) {
+            cnf_err!(
+                errs,
                 "CNF-3.1: motif '{mid}' (lengthQ={}) is periodic",
                 md.length_q
-            ));
-        }
-        if md.lead_in_q.num() < 0 || md.events.iter().any(|e| e.dq.num() < 0) {
-            for e in md.events.iter().filter(|e| e.dq.num() < 0) {
-                if e.dq < md.lead_in_q
-                    || e.articulation != Articulation::Anticipate
-                    || e.resolves_dq != Some(Rational::ZERO)
-                {
-                    errs.push(format!(
-                        "CNF-3.3 F03: motif '{mid}' invalid negative dq={}",
-                        e.dq
-                    ));
-                }
-            }
-            let realized = doc
-                .base_l2
-                .instances
-                .iter()
-                .filter(|i| &i.motif_id == mid)
-                .any(|inst| {
-                    let Some(&(_, q_ep_min, _, _, cont)) = ep_info.get(&inst.epoch_id) else {
-                        return false;
-                    };
-                    let (len_f, qs_f, qo_f, lead_f) = (
-                        md.length_q.to_frac128(),
-                        inst.q_start.to_frac128(),
-                        inst.q_origin.to_frac128(),
-                        md.lead_in_q.to_frac128(),
-                    );
-                    let orig0 =
-                        qo_f + len_f * Frac128::from_int(((qs_f - qo_f) / len_f).ceil_i64());
-                    md.events.iter().any(|me| {
-                        let qp = orig0 + me.dq.to_frac128();
-                        me.dq.num() < 0
-                            && qs_f + lead_f <= qp
-                            && qp < qs_f
-                            && (qp >= q_ep_min.to_frac128() || cont)
-                    })
-                });
-            if !realized {
-                errs.push(format!("CNF-3.3 F03: motif '{mid}' negative leadInQ={} has zero realized pre-qStart pickups", md.lead_in_q));
-            }
+            );
         }
     }
 
+    let sw_by_ep = build_swing_index(&doc.base_l2.time_fields);
+    let two_thirds = Rational::new_raw(2, 3).expect("2/3");
+    let mut stream_2_3_cells: HashMap<(StreamKey, i64, i64), Vec<Frac128>> = HashMap::new();
+    let mut record_2_3 = |sk: StreamKey, q: Rational, pol: SwingPolicy, errs: &mut Vec<String>| {
+        if let Some(sw) = effective_swing(&sw_by_ep, &sk.0, q, pol)
+            && sw.ratio == two_thirds
+        {
+            let qg = q.to_frac128() * Frac128::from_int(sw.grid_div);
+            if is_pow2(qg.den) && qg.den > 2 {
+                cnf_err!(errs, "CNF-6a F02: sub-cell binary q={q} under ratio=2/3");
+            }
+            let c = qg.floor_i64();
+            stream_2_3_cells
+                .entry((sk, sw.grid_div, c))
+                .or_default()
+                .push(qg - Frac128::from_int(c));
+        }
+    };
+
+    let mut sparse_by_stream: BTreeMap<StreamKey, BTreeMap<Rational, &SparseRhythmEvent>> =
+        BTreeMap::new();
+    for sev in &doc.base_l2.sparse_events {
+        if let Some(why) = bad_swing_pol(
+            doc,
+            &sw_by_ep,
+            &sev.epoch_id,
+            sev.q,
+            sev.q,
+            sev.swing_policy,
+        ) {
+            cnf_err!(errs, "CNF-6c F05: {why} on sparseEvent '{}'", sev.id);
+        }
+        let sk = (
+            sev.epoch_id.clone(),
+            doc_sound_key(doc, sev.layer, sev.sound_id.as_deref()),
+        );
+        if sparse_by_stream
+            .entry(sk.clone())
+            .or_default()
+            .insert(sev.q, sev)
+            .is_some()
+        {
+            cnf_err!(
+                errs,
+                "CNF-1.2: duplicate sparseEvents at ({}, {}, q={})",
+                sk.0,
+                sk.1,
+                sev.q
+            );
+        }
+        if !matches!(sev.articulation, Articulation::Mute | Articulation::Rest) {
+            record_2_3(sk, sev.q, sev.swing_policy, &mut errs);
+        }
+    }
+
+    let w_bits_of = |s: Salience, w: Option<f64>| w.unwrap_or_else(|| s.default_weight()).to_bits();
+    let mut insts_by_stream: BTreeMap<StreamKey, Vec<&MotifInstance>> = BTreeMap::new();
+    let mut stream_evs: BTreeMap<StreamKey, BTreeMap<Rational, RealizedRow<'_>>> = BTreeMap::new();
+    let mut slot_offsets: HashMap<(&str, usize), Vec<i64>> = HashMap::new();
+    let (mut two_bar_halves, mut seen_2bar, mut realized_neg) =
+        (Vec::new(), BTreeSet::new(), HashSet::new());
+
     for inst in &doc.base_l2.instances {
-        let (Some(md), Some(&(_, _, _, bq, _))) = (
-            doc.base_l2.motifs.get(&inst.motif_id),
-            ep_info.get(&inst.epoch_id),
-        ) else {
+        let eff_opt = view.tl.eff_map.get(&inst.epoch_id);
+        let (qa, qb) = eff_opt.map_or((inst.q_start, inst.q_end), |e| {
+            (inst.q_start.max(e.q_min), inst.q_end.min(e.q_max))
+        });
+        if let Some(why) = bad_swing_pol(doc, &sw_by_ep, &inst.epoch_id, qa, qb, inst.swing_policy)
+        {
+            cnf_err!(errs, "CNF-6c F05: {why} on '{}'", inst.id);
+        }
+        let sk = (
+            inst.epoch_id.clone(),
+            doc_sound_key(doc, inst.layer, inst.sound_id.as_deref()),
+        );
+        insts_by_stream.entry(sk.clone()).or_default().push(inst);
+
+        let (Some(md), Some(eff)) = (doc.base_l2.motifs.get(&inst.motif_id), eff_opt) else {
             continue;
         };
-        let ratio = md.length_q.to_frac128() / bq.to_frac128();
-        if ratio.den == 1 && ratio.num > 2 {
-            errs.push(format!(
+        let (len_f, qs_f, qe_f) = (
+            md.length_q.to_frac128(),
+            inst.q_start.to_frac128(),
+            inst.q_end.to_frac128(),
+        );
+        let bq = gauge_bar_q(&eff.gauge);
+        let two_bq_f = bq.to_frac128() * Frac128::from_int(2);
+        if len_f > two_bq_f {
+            cnf_err!(
+                errs,
                 "CNF-3.3 F01: motif '{}' lengthQ={} > 2*barQ ({bq})",
-                md.id, md.length_q
-            ));
-        } else if ratio.den == 1 && ratio.num == 2 {
+                md.id,
+                md.length_q
+            );
+        } else if len_f == two_bq_f && seen_2bar.insert((md.id.as_str(), bq)) {
             let (mut h0, mut h1) = (StructMap::new(), StructMap::new());
             for (&dq, &sig) in &slots_by_m[&md.id] {
                 if dq < bq {
@@ -691,206 +856,71 @@ pub fn validate_cnf(doc: &RhythmGrammarDoc) -> Vec<String> {
                     h1.insert(sh, sig);
                 }
             }
-            if delta_struct_count(&h0, &h1) <= 2 {
-                errs.push(format!(
+            let (ad, rm, mo) = struct_diff(&h0, &h1);
+            if ad.len() + rm.len() + mo.len() <= 2 {
+                cnf_err!(
+                    errs,
                     "CNF-3.3 F01: 2-bar motif '{}' halves within delta_struct <= 2",
                     md.id
-                ));
+                );
             }
-            if doc.base_l2.motifs.values().any(|o| {
-                o.id != md.id
-                    && o.length_q == bq
-                    && (slots_by_m[&o.id] == h0 || slots_by_m[&o.id] == h1)
-            }) {
-                errs.push(format!(
-                    "CNF-3.3 F01: 2-bar motif '{}' has recurring 1-bar half",
-                    md.id
-                ));
-            }
+            two_bar_halves.push((md.id.as_str(), bq, h0, h1));
         }
-    }
 
-    let mut insts_by_stream: BTreeMap<(&str, String), Vec<&MotifInstance>> = BTreeMap::new();
-    for inst in &doc.base_l2.instances {
-        let sk = sound_bucket_key(
-            inst.sound_id.as_deref(),
-            resolve_doc_layer(doc, inst.layer, inst.sound_id.as_deref()),
-        );
-        insts_by_stream
-            .entry((inst.epoch_id.as_str(), sk))
-            .or_default()
-            .push(inst);
-    }
-    for ((eid, sk), mut list) in insts_by_stream {
-        list.sort_by_key(|a| (a.q_start, a.q_end));
-        for p in list.windows(2) {
-            if p[0].q_end > p[1].q_start {
-                errs.push(format!(
-                    "CNF-1.2: overlapping instances '{}' and '{}' on ({eid}, {sk})",
-                    p[0].id, p[1].id
-                ));
-            } else if p[0].q_end == p[1].q_start
-                && p[0].motif_id == p[1].motif_id
-                && p[0].swing_policy == p[1].swing_policy
-            {
-                let lq = doc.base_l2.motifs[&p[0].motif_id].length_q;
-                if rat_rem_euclid(p[0].q_origin, lq) == rat_rem_euclid(p[1].q_origin, lq) {
-                    errs.push(format!(
-                        "CNF-2.2: uncoalesced instances '{}' and '{}'",
-                        p[0].id, p[1].id
-                    ));
-                }
-            }
-        }
-    }
-
-    let sw_by_ep = build_swing_index(&doc.base_l2.time_fields);
-    let (half_q, two_thirds) = (
-        Rational::new_raw(1, 2).expect("1/2"),
-        Rational::new_raw(2, 3).expect("2/3"),
-    );
-    for inst in &doc.base_l2.instances {
-        let has_sw = doc.base_l2.time_fields.iter().any(|tf| {
-            tf.epoch_id == inst.epoch_id
-                && tf.q_start < inst.q_end
-                && tf.q_end > inst.q_start
-                && tf.swing.is_some_and(|s| s.ratio != half_q)
-        });
-        match inst.swing_policy {
-            SwingPolicy::Straight if !has_sw => {
-                errs.push(format!("CNF-6c F05: redundant Straight on '{}'", inst.id))
-            }
-            SwingPolicy::Override(sw) if sw.ratio == half_q => {
-                errs.push(format!("CNF-6c F05: Override(50%) on '{}'", inst.id))
-            }
-            SwingPolicy::Override(sw)
-                if active_swing(&sw_by_ep, &inst.epoch_id, inst.q_start) == Some(sw) =>
-            {
-                errs.push(format!(
-                    "CNF-6c F05: Override matches active swing on '{}'",
-                    inst.id
-                ));
-            }
-            _ => {}
-        }
-    }
-
-    type StreamKey = (String, String);
-    let mut motif_emits = HashMap::new();
-    let mut stream_2_3_cells: HashMap<(StreamKey, i64, i64), Vec<Frac128>> = HashMap::new();
-    let mut record_2_3 =
-        |sk: StreamKey, eid: &str, q: Rational, pol: SwingPolicy, errs: &mut Vec<String>| {
-            if let Some(sw) = effective_swing(&sw_by_ep, eid, q, pol)
-                && sw.ratio == two_thirds
-            {
-                let qg = q.to_frac128() * Frac128::from_int(sw.grid_div);
-                if is_pow2_i128(qg.den) && qg.den > 2 {
-                    errs.push(format!(
-                        "CNF-6a F02: sub-cell binary q={q} under ratio=2/3 (gridDiv={})",
-                        sw.grid_div
-                    ));
-                }
-                let c = qg.floor_i64();
-                stream_2_3_cells
-                    .entry((sk, sw.grid_div, c))
-                    .or_default()
-                    .push(qg - Frac128::from_int(c));
-            }
-        };
-
-    let mut sparse_by_key: HashMap<(StreamKey, Rational), &SparseRhythmEvent> = HashMap::new();
-    let mut sparse_by_stream: HashMap<StreamKey, BTreeMap<Rational, &SparseRhythmEvent>> =
-        HashMap::new();
-    for sev in &doc.base_l2.sparse_events {
-        let sk = (
-            sev.epoch_id.clone(),
-            sound_bucket_key(
-                sev.sound_id.as_deref(),
-                resolve_doc_layer(doc, sev.layer, sev.sound_id.as_deref()),
-            ),
-        );
-        if sparse_by_key.insert((sk.clone(), sev.q), sev).is_some() {
-            errs.push(format!(
-                "CNF-1.2: duplicate sparseEvents at ({}, {}, q={})",
-                sk.0, sk.1, sev.q
-            ));
-        }
-        sparse_by_stream
-            .entry(sk.clone())
-            .or_default()
-            .insert(sev.q, sev);
-        if !matches!(sev.articulation, Articulation::Mute | Articulation::Rest) {
-            record_2_3(sk, &sev.epoch_id, sev.q, sev.swing_policy, &mut errs);
-        }
-    }
-
-    for inst in &doc.base_l2.instances {
-        let Some(md) = doc.base_l2.motifs.get(&inst.motif_id) else {
-            continue;
-        };
-        if md.length_q.num() <= 0 {
-            continue;
-        }
-        let sk = (
-            inst.epoch_id.clone(),
-            sound_bucket_key(
-                inst.sound_id.as_deref(),
-                resolve_doc_layer(doc, inst.layer, inst.sound_id.as_deref()),
-            ),
-        );
-        let (len_f, qo_f, qs_f, qe_f, lead_f) = (
-            md.length_q.to_frac128(),
-            inst.q_origin.to_frac128(),
-            inst.q_start.to_frac128(),
-            inst.q_end.to_frac128(),
-            md.lead_in_q.to_frac128(),
-        );
-        for cyc in ((qs_f - qo_f) / len_f).floor_i64()..=((qe_f - qo_f - lead_f) / len_f).ceil_i64()
+        let (prev_ref, is_2bar) = (view.tl.prev_cont_map.get(&inst.epoch_id), len_f == two_bq_f);
+        for (orig_f, evs) in clamped_motif_cycles(inst, md, eff, prev_ref, &view.tl.eff_map, false)
         {
-            let orig_f = qo_f + len_f * Frac128::from_int(cyc);
             let (mut attacks, mut muted_or_mod, mut cyc_qs) = (0usize, 0usize, BTreeSet::new());
-            for me in &md.events {
-                let qp_f = orig_f + me.dq.to_frac128();
-                if qp_f < qs_f + lead_f || qp_f >= qe_f {
-                    continue;
+            for (e_idx, me, emit_eid, emit_q, _, res_q) in evs {
+                if me.dq.num() < 0 && orig_f + me.dq.to_frac128() < qs_f {
+                    realized_neg.insert(md.id.as_str());
                 }
-                let Ok(qp) = Rational::from_frac_bounded(qp_f) else {
-                    continue;
-                };
-                if ep_info.get(&inst.epoch_id).is_some_and(|r| qp < r.1) {
-                    continue;
-                }
-                let res_q = me
-                    .resolves_dq
-                    .and_then(|rdq| Rational::from_frac_bounded(orig_f + rdq.to_frac128()).ok());
-                motif_emits.insert(
-                    (sk.clone(), qp),
+                let emit_sk = (emit_eid.to_string(), sk.1.clone());
+                let cross_ep = emit_eid != inst.epoch_id;
+                let sig = (me.salience, me.articulation, res_q, inst.swing_policy);
+                let cov = (!cross_ep && is_2bar).then_some(md.id.as_str());
+                stream_evs.entry(emit_sk.clone()).or_default().insert(
+                    emit_q,
                     (
-                        me.salience,
-                        me.articulation,
-                        res_q,
-                        me.weight,
+                        sig,
+                        w_bits_of(me.salience, me.weight),
                         me.offset_us,
-                        inst.swing_policy,
+                        cross_ep,
+                        cov,
+                        false,
                     ),
                 );
                 if me.articulation != Articulation::Rest {
                     attacks += 1;
-                    cyc_qs.insert(qp);
-                    if let Some(sev) = sparse_by_key.get(&(sk.clone(), qp)) {
+                    if !cross_ep {
+                        cyc_qs.insert(emit_q);
+                    }
+                    if let Some(&sev) = sparse_by_stream.get(&emit_sk).and_then(|m| m.get(&emit_q))
+                    {
                         if matches!(sev.articulation, Articulation::Mute | Articulation::Rest)
                             || (sev.salience, sev.articulation, sev.resolves_beat_q)
                                 != (me.salience, me.articulation, res_q)
                         {
                             muted_or_mod += 1;
+                        } else if sev.swing_policy == inst.swing_policy {
+                            slot_offsets
+                                .entry((md.id.as_str(), e_idx))
+                                .or_default()
+                                .push(sev.offset_us);
                         }
                     } else {
-                        record_2_3(sk.clone(), &inst.epoch_id, qp, inst.swing_policy, &mut errs);
+                        slot_offsets
+                            .entry((md.id.as_str(), e_idx))
+                            .or_default()
+                            .push(me.offset_us);
+                        record_2_3(emit_sk, emit_q, inst.swing_policy, &mut errs);
                     }
                 }
             }
             if qs_f <= orig_f
                 && orig_f + len_f <= qe_f
+                && eff.q_min.to_frac128() <= orig_f
+                && orig_f + len_f <= eff.q_max.to_frac128()
                 && let (Ok(c_qs), Ok(c_qe)) = (
                     Rational::from_frac_bounded(orig_f),
                     Rational::from_frac_bounded(orig_f + len_f),
@@ -908,554 +938,145 @@ pub fn validate_cnf(doc: &RhythmGrammarDoc) -> Vec<String> {
                         .count()
                 });
                 if muted_or_mod + added > 2 {
-                    errs.push(format!(
-                        "CNF-5.2 F08: instance '{}' cycle q={c_qs} delta_struct={} > 2",
-                        inst.id,
-                        muted_or_mod + added
-                    ));
+                    cnf_err!(
+                        errs,
+                        "CNF-5.2 F08: instance '{}' cycle q={c_qs} delta_struct > 2",
+                        inst.id
+                    );
                 }
                 if attacks > 0
                     && attacks.saturating_sub(muted_or_mod) < 1usize.max(attacks.div_ceil(2))
                 {
-                    errs.push(format!(
-                        "CNF-5.2 F08: instance '{}' cycle q={c_qs} insufficient surviving hits",
+                    cnf_err!(
+                        errs,
+                        "CNF-5.2 F08: instance '{}' cycle q={c_qs} over-muted",
                         inst.id
-                    ));
-                }
-            }
-        }
-    }
-
-    for ((sk, q), sev) in &sparse_by_key {
-        match motif_emits.get(&(sk.clone(), *q)) {
-            None if sev.articulation == Articulation::Mute => errs.push(format!(
-                "CNF-5.1: no-op Mute sparseEvent '{}' at q={q}",
-                sev.id
-            )),
-            Some(&m_ev)
-                if same_realized_ev(
-                    (
-                        sev.salience,
-                        sev.articulation,
-                        sev.resolves_beat_q,
-                        sev.weight,
-                        sev.offset_us,
-                        sev.swing_policy,
-                    ),
-                    m_ev,
-                ) =>
-            {
-                errs.push(format!("CNF-5.1: no-op sparseEvent '{}' at q={q}", sev.id));
-            }
-            _ => {}
-        }
-    }
-
-    let (rem_2_3, rem_1_2) = (Frac128::new(2, 3), Frac128::new(1, 2));
-    for (((eid, sk), g, cell), rems) in stream_2_3_cells {
-        let has_partner = rems.iter().any(|r| r.den % 3 == 0 && *r != rem_2_3);
-        if !has_partner && rems.contains(&rem_2_3) {
-            errs.push(format!(
-                "CNF-6a F02: bare 2/3 in ({eid}, {sk}, g={g}, cell={cell})"
-            ));
-        }
-        if has_partner && rems.contains(&rem_1_2) {
-            errs.push(format!(
-                "CNF-6a F02: mixed 1/2 and 1/3 in ({eid}, {sk}, g={g}, cell={cell})"
-            ));
-        }
-    }
-    errs
-}
-
-#[derive(Debug, Clone, PartialEq)]
-struct StreamEv {
-    q: Rational,
-    salience: Salience,
-    articulation: Articulation,
-    resolves_beat_q: Option<Rational>,
-    resolves_epoch_id: Option<String>,
-    weight: Option<f64>,
-    offset_us: i64,
-    swing_policy: SwingPolicy,
-}
-
-impl StreamEv {
-    fn to_sparse(
-        &self,
-        seq: &mut usize,
-        eid: &str,
-        layer: VoiceLayer,
-        sid: &Option<String>,
-    ) -> SparseRhythmEvent {
-        let id = format!("sp_{}", *seq);
-        *seq += 1;
-        SparseRhythmEvent {
-            id,
-            epoch_id: eid.to_string(),
-            q: self.q,
-            layer,
-            sound_id: sid.clone(),
-            swing_policy: self.swing_policy,
-            salience: self.salience,
-            articulation: self.articulation,
-            resolves_beat_q: self.resolves_beat_q,
-            resolves_epoch_id: self.resolves_epoch_id.clone(),
-            weight: self.weight,
-            offset_us: self.offset_us,
-        }
-    }
-}
-
-type StreamId = (String, Option<String>, VoiceLayer);
-type SkelKey = (Rational, StructMap);
-
-#[derive(Clone)]
-struct BarCell {
-    q_start: Rational,
-    q_end: Rational,
-    bar_q: Rational,
-    is_full: bool,
-    swing_policy: SwingPolicy,
-    full_slots: StructMap,
-    raw_evs: Vec<StreamEv>,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn segment_stream_dp(
-    sid: &StreamId,
-    cells: &[BarCell],
-    new_motifs: &BTreeMap<String, MotifDef>,
-    skel_to_mid: &BTreeMap<SkelKey, String>,
-    has_sources: bool,
-    inst_seq: &mut usize,
-    sp_seq: &mut usize,
-    new_insts: &mut Vec<MotifInstance>,
-    new_sparse: &mut Vec<SparseRhythmEvent>,
-) {
-    let n = cells.len();
-    if n == 0 {
-        return;
-    }
-    let bf = cells[0].bar_q.to_frac128();
-    let cand_1bar: Vec<(&String, &MotifDef, StructMap, i64)> = new_motifs
-        .iter()
-        .filter_map(|(mid, md)| {
-            let mult = bf / md.length_q.to_frac128();
-            (mult.den == 1 && mult.num >= 1)
-                .then(|| (mid, md, motif_struct_slots(md), mult.num as i64))
-        })
-        .collect();
-    let cand_2bar: Vec<(&String, StructMap)> = new_motifs
-        .iter()
-        .filter(|(_, md)| md.length_q.to_frac128() == bf * Frac128::from_int(2))
-        .map(|(mid, md)| (mid, motif_struct_slots(md)))
-        .collect();
-
-    type DpKey = (usize, usize, Vec<(Frac128, Frac128, String)>);
-    #[derive(Clone)]
-    enum Act {
-        Raw(usize),
-        Run(usize, String, SwingPolicy),
-    }
-    let (mut dp_cost, mut dp_act) = (vec![None::<DpKey>; n + 1], vec![None::<Act>; n + 1]);
-    dp_cost[n] = Some((0, 0, Vec::new()));
-
-    for i in (0..n).rev() {
-        let (t_tail, ni_tail, v_tail) = dp_cost[i + 1].clone().unwrap();
-        let mut best_k: DpKey = (t_tail + cells[i].raw_evs.len(), ni_tail, v_tail);
-        let mut best_a = Act::Raw(i + 1);
-        let c_i = &cells[i];
-        let mut consider_run = |j: usize, sp_cost: usize, mid: &str| {
-            let (t_r, ni_r, v_r) = dp_cost[j].clone().unwrap();
-            let mut cv = vec![(
-                -cells[j - 1].q_end.to_frac128(),
-                c_i.q_start.to_frac128(),
-                mid.to_string(),
-            )];
-            cv.extend(v_r);
-            let ck = (1 + sp_cost + t_r, 1 + ni_r, cv);
-            if ck < best_k {
-                best_k = ck;
-                best_a = Act::Run(j, mid.to_string(), c_i.swing_policy);
-            }
-        };
-        if c_i.is_full {
-            for &(mid, md, ref m_sub, mult) in &cand_1bar {
-                let sub_att = m_sub.values().filter(|s| s.1 != Articulation::Rest).count();
-                if sub_att == 0 {
-                    continue;
-                }
-                let (min_surv, sub_f, mut sp_acc) = (
-                    1usize.max(sub_att.div_ceil(2)),
-                    md.length_q.to_frac128(),
-                    0usize,
-                );
-                for j in (i + 1)..=n {
-                    let cj = &cells[j - 1];
-                    if (j > i + 1 && cells[j - 2].q_end != cj.q_start)
-                        || !cj.is_full
-                        || cj.swing_policy != c_i.swing_policy
-                        || skel_to_mid
-                            .get(&(cj.bar_q, cj.full_slots.clone()))
-                            .is_some_and(|ex| ex != mid)
-                    {
-                        break;
-                    }
-                    let (mut bar_ds, mut ok) = (0usize, true);
-                    for m in 0..mult {
-                        let lo_f = sub_f * Frac128::from_int(m);
-                        let sub_act: StructMap = cj
-                            .full_slots
-                            .iter()
-                            .filter(|&(&dq, _)| {
-                                lo_f <= dq.to_frac128() && dq.to_frac128() < lo_f + sub_f
-                            })
-                            .filter_map(|(&dq, &s)| {
-                                Some((Rational::from_frac_bounded(dq.to_frac128() - lo_f).ok()?, s))
-                            })
-                            .collect();
-                        let (ad, rm, mo) = struct_diff(m_sub, &sub_act);
-                        let ds = ad.len() + rm.len() + mo.len();
-                        if ds > 2 || sub_att.saturating_sub(rm.len() + mo.len()) < min_surv {
-                            ok = false;
-                            break;
-                        }
-                        bar_ds += ds;
-                    }
-                    if !ok {
-                        break;
-                    }
-                    sp_acc += bar_ds;
-                    consider_run(j, sp_acc, mid);
-                }
-            }
-            for &(mid, ref m2_slots) in &cand_2bar {
-                let mut j = i;
-                while j + 1 < n {
-                    let (b0, b1) = (&cells[j], &cells[j + 1]);
-                    if (j > i && cells[j - 1].q_end != b0.q_start)
-                        || !b0.is_full
-                        || !b1.is_full
-                        || b0.q_end != b1.q_start
-                        || b0.swing_policy != c_i.swing_policy
-                        || b1.swing_policy != c_i.swing_policy
-                        || &combine_2bar_slots(&b0.full_slots, &b1.full_slots, bf) != m2_slots
-                    {
-                        break;
-                    }
-                    j += 2;
-                    consider_run(j, 0, mid);
-                }
-            }
-        }
-        dp_cost[i] = Some(best_k);
-        dp_act[i] = Some(best_a);
-    }
-
-    let wire_layer = if has_sources && sid.1.is_some() {
-        VoiceLayer::Pulse
-    } else {
-        sid.2
-    };
-    let mut cur = 0;
-    while cur < n {
-        match dp_act[cur].clone().unwrap() {
-            Act::Raw(nxt) => {
-                for ev in cells[cur..nxt].iter().flat_map(|c| &c.raw_evs) {
-                    new_sparse.push(ev.to_sparse(sp_seq, &sid.0, wire_layer, &sid.1));
-                }
-                cur = nxt;
-            }
-            Act::Run(next_i, mid, pol) => {
-                let (qs, qe) = (cells[cur].q_start, cells[next_i - 1].q_end);
-                new_insts.push(MotifInstance {
-                    id: format!("mi_{}", *inst_seq),
-                    epoch_id: sid.0.clone(),
-                    motif_id: mid.clone(),
-                    q_start: qs,
-                    q_end: qe,
-                    layer: wire_layer,
-                    q_origin: qs,
-                    sound_id: sid.1.clone(),
-                    swing_policy: pol,
-                });
-                *inst_seq += 1;
-                let md = &new_motifs[&mid];
-                let (len_f, qs_f, qe_f) =
-                    (md.length_q.to_frac128(), qs.to_frac128(), qe.to_frac128());
-                let mut expected: BTreeMap<Rational, (&MotifEvent, Option<Rational>)> =
-                    BTreeMap::new();
-                for c in 0..((qe_f - qs_f) / len_f).floor_i64() {
-                    let orig_f = qs_f + len_f * Frac128::from_int(c);
-                    for me in &md.events {
-                        if let Ok(qp) = Rational::from_frac_bounded(orig_f + me.dq.to_frac128()) {
-                            let rq = me.resolves_dq.and_then(|r| {
-                                Rational::from_frac_bounded(orig_f + r.to_frac128()).ok()
-                            });
-                            expected.insert(qp, (me, rq));
-                        }
-                    }
-                }
-                let actual: BTreeMap<Rational, &StreamEv> = cells[cur..next_i]
-                    .iter()
-                    .flat_map(|c| &c.raw_evs)
-                    .map(|e| (e.q, e))
-                    .collect();
-                for (&qp, &(me, _)) in &expected {
-                    if !actual.contains_key(&qp) && me.articulation != Articulation::Rest {
-                        let id = format!("sp_{}", *sp_seq);
-                        *sp_seq += 1;
-                        new_sparse.push(SparseRhythmEvent {
-                            id,
-                            epoch_id: sid.0.clone(),
-                            q: qp,
-                            layer: wire_layer,
-                            sound_id: sid.1.clone(),
-                            swing_policy: pol,
-                            articulation: Articulation::Mute,
-                            ..Default::default()
-                        });
-                    }
-                }
-                for (&qp, ev) in &actual {
-                    let ev_t = (
-                        ev.salience,
-                        ev.articulation,
-                        ev.resolves_beat_q,
-                        ev.weight,
-                        ev.offset_us,
-                        ev.swing_policy,
                     );
-                    if expected.get(&qp).is_none_or(|&(me, rq)| {
-                        !same_realized_ev(
-                            ev_t,
-                            (
-                                me.salience,
-                                me.articulation,
-                                rq,
-                                me.weight,
-                                me.offset_us,
-                                pol,
-                            ),
-                        )
-                    }) {
-                        new_sparse.push(ev.to_sparse(sp_seq, &sid.0, wire_layer, &sid.1));
-                    }
                 }
-                cur = next_i;
             }
         }
     }
-}
 
-/// Canonicalizes `doc.base_l2` into `D1 = A` (strict `C = 1`) + `D2 = A` (flat `reuse >= 2`
-/// content-addressed `MotifDef`s) closing `F01`, `F02`, `F03`, `F05`, `F06`, `F07`, and `F08`.
-pub fn canonicalize_l2(doc: &RhythmGrammarDoc) -> RhythmGrammarDoc {
-    let mut out = doc.clone();
-    let sw_by_ep = build_swing_index(&doc.base_l2.time_fields);
-    let (half_q, two_thirds) = (
-        Rational::new_raw(1, 2).expect("1/2"),
-        Rational::new_raw(2, 3).expect("2/3"),
-    );
-    let (ep_order, ep_bounds) = epoch_table(doc);
-
-    let mut stream_map: BTreeMap<StreamId, BTreeMap<Rational, StreamEv>> = BTreeMap::new();
-    let mut preserved_polymetric = Vec::new();
-
-    for inst in &doc.base_l2.instances {
-        let (Some(md), Some(&(ep, q_ep_min, q_ep_max, bq, _))) = (
-            doc.base_l2.motifs.get(&inst.motif_id),
-            ep_bounds.get(&inst.epoch_id),
-        ) else {
-            continue;
-        };
-        if md.length_q.num() <= 0 || inst.q_end <= inst.q_start {
-            continue;
-        }
-        if (md.length_q.to_frac128() / bq.to_frac128()).den != 1
-            && (bq.to_frac128() / md.length_q.to_frac128()).den != 1
-        {
-            let mut p_inst = inst.clone();
-            if !doc.base_l2.sources.is_empty() && p_inst.sound_id.is_some() {
-                p_inst.layer = VoiceLayer::Pulse;
-            }
-            preserved_polymetric.push(p_inst);
-            continue;
-        }
-        let layer = resolve_doc_layer(doc, inst.layer, inst.sound_id.as_deref());
-        let ev_table = stream_map
-            .entry((inst.epoch_id.clone(), inst.sound_id.clone(), layer))
-            .or_default();
-        let (len_f, qo_f, qs_f, qe_f, lead_f) = (
-            md.length_q.to_frac128(),
-            inst.q_origin.to_frac128(),
-            inst.q_start.to_frac128(),
-            inst.q_end.to_frac128(),
-            md.lead_in_q.to_frac128(),
+    for mid in needs_neg.into_iter().filter(|m| !realized_neg.contains(m)) {
+        cnf_err!(
+            errs,
+            "CNF-3.3 F03: motif '{mid}' negative leadInQ has zero realized pickups"
         );
-        let has_neg_ant_0 = md.events.iter().any(|e| {
-            e.dq.num() < 0
-                && e.articulation == Articulation::Anticipate
-                && e.resolves_dq == Some(Rational::ZERO)
-        });
-        for cyc in ((qs_f - qo_f) / len_f).floor_i64()..=((qe_f - qo_f - lead_f) / len_f).ceil_i64()
-        {
-            let orig_f = qo_f + len_f * Frac128::from_int(cyc);
-            let skip_rest0 = has_neg_ant_0
-                && orig_f == q_ep_min.to_frac128()
-                && ep.junction_from_prev != Junction::Continuous;
-            for me in &md.events {
-                let qp_f = orig_f + me.dq.to_frac128();
-                if qp_f >= qs_f + lead_f
-                    && qp_f < qe_f
-                    && qp_f >= q_ep_min.to_frac128()
-                    && qp_f <= q_ep_max.to_frac128()
-                    && !(skip_rest0 && me.dq.is_zero() && me.articulation == Articulation::Rest)
-                    && let Ok(qp) = Rational::from_frac_bounded(qp_f)
-                {
-                    ev_table.insert(
-                        qp,
-                        StreamEv {
-                            q: qp,
-                            salience: me.salience,
-                            articulation: me.articulation,
-                            resolves_beat_q: me.resolves_dq.and_then(|rdq| {
-                                Rational::from_frac_bounded(orig_f + rdq.to_frac128()).ok()
-                            }),
-                            resolves_epoch_id: None,
-                            weight: me.weight,
-                            offset_us: me.offset_us,
-                            swing_policy: inst.swing_policy,
-                        },
+    }
+    for ((eid, sk), mut list) in insts_by_stream {
+        list.sort_by_key(|a| (a.q_start, a.q_end));
+        for p in list.windows(2) {
+            if p[0].q_end > p[1].q_start {
+                cnf_err!(
+                    errs,
+                    "CNF-1.2: overlapping instances '{}' and '{}' on ({eid}, {sk})",
+                    p[0].id,
+                    p[1].id
+                );
+            } else if (p[0].q_end, &p[0].motif_id, p[0].swing_policy)
+                == (p[1].q_start, &p[1].motif_id, p[1].swing_policy)
+            {
+                let lq = doc.base_l2.motifs[&p[0].motif_id].length_q;
+                if rat_rem_euclid(p[0].q_origin, lq) == rat_rem_euclid(p[1].q_origin, lq) {
+                    cnf_err!(
+                        errs,
+                        "CNF-2.2: uncoalesced instances '{}' and '{}'",
+                        p[0].id,
+                        p[1].id
+                    );
+                }
+            }
+        }
+    }
+    for (mid, md) in &doc.base_l2.motifs {
+        for (e_idx, me) in md.events.iter().enumerate() {
+            if me.articulation != Articulation::Rest
+                && let Some(offs) = slot_offsets.get_mut(&(mid.as_str(), e_idx))
+                && !offs.is_empty()
+            {
+                offs.sort_unstable();
+                let med = offs[(offs.len() - 1) / 2];
+                if me.offset_us != med {
+                    cnf_err!(
+                        errs,
+                        "CNF-4.2 F08: motif '{mid}' dq={} offsetUs != median {med}",
+                        me.dq
                     );
                 }
             }
         }
     }
 
-    for sev in doc
-        .base_l2
-        .sparse_events
-        .iter()
-        .filter(|s| ep_bounds.contains_key(&s.epoch_id))
-    {
-        let layer = resolve_doc_layer(doc, sev.layer, sev.sound_id.as_deref());
-        let ev_table = stream_map
-            .entry((sev.epoch_id.clone(), sev.sound_id.clone(), layer))
-            .or_default();
-        if sev.articulation == Articulation::Mute {
-            ev_table.remove(&sev.q);
-        } else {
-            ev_table.insert(
-                sev.q,
-                StreamEv {
-                    q: sev.q,
-                    salience: sev.salience,
-                    articulation: sev.articulation,
-                    resolves_beat_q: sev.resolves_beat_q,
-                    resolves_epoch_id: sev.resolves_epoch_id.clone(),
-                    weight: sev.weight,
-                    offset_us: sev.offset_us,
-                    swing_policy: sev.swing_policy,
-                },
+    for (sk, sp_map) in &sparse_by_stream {
+        let ev_map = stream_evs.entry(sk.clone()).or_default();
+        for (&q, sev) in sp_map {
+            let sev_sig = (
+                sev.salience,
+                sev.articulation,
+                sev.resolves_beat_q,
+                sev.swing_policy,
+            );
+            let sev_wb = w_bits_of(sev.salience, sev.weight);
+            let mut is_struct = true;
+            match ev_map.get(&q) {
+                None if sev.articulation == Articulation::Mute => {
+                    cnf_err!(
+                        errs,
+                        "CNF-5.1: no-op Mute sparseEvent '{}' at q={q}",
+                        sev.id
+                    );
+                    is_struct = false;
+                }
+                Some(m) if (sev_sig, sev_wb, sev.offset_us) == (m.0, m.1, m.2) => {
+                    cnf_err!(errs, "CNF-5.1: no-op sparseEvent '{}' at q={q}", sev.id);
+                    is_struct = false;
+                }
+                Some(m)
+                    if !matches!(sev.articulation, Articulation::Mute | Articulation::Rest)
+                        && sev_sig == m.0
+                        && sev.resolves_epoch_id.is_none() =>
+                {
+                    is_struct = false;
+                }
+                _ => {}
+            }
+            let cov = ev_map
+                .get(&q)
+                .and_then(|p| (!is_struct).then_some(p.4).flatten());
+            ev_map.insert(
+                q,
+                (
+                    sev_sig,
+                    sev_wb,
+                    sev.offset_us,
+                    sev.resolves_epoch_id.is_some(),
+                    cov,
+                    is_struct,
+                ),
             );
         }
     }
 
-    let (rem_2_3, rem_1_2) = (Frac128::new(2, 3), Frac128::new(1, 2));
-    for ((eid, _, _), ev_table) in &mut stream_map {
-        let mut stage1: Vec<StreamEv> = std::mem::take(ev_table).into_values().collect();
-        for ev in &mut stage1 {
-            let enc_sw = active_swing(&sw_by_ep, eid, ev.q);
-            ev.swing_policy = match ev.swing_policy {
-                SwingPolicy::Straight if enc_sw.is_none_or(|s| s.ratio == half_q) => {
-                    SwingPolicy::Inherit
-                }
-                SwingPolicy::Override(sw) if Some(sw) == enc_sw => SwingPolicy::Inherit,
-                SwingPolicy::Override(sw) if sw.ratio == half_q => {
-                    if enc_sw.is_some_and(|s| s.ratio != half_q) {
-                        SwingPolicy::Straight
-                    } else {
-                        SwingPolicy::Inherit
-                    }
-                }
-                other => other,
-            };
-            if let Some(sw) = effective_swing(&sw_by_ep, eid, ev.q, ev.swing_policy)
-                && sw.ratio == two_thirds
-            {
-                let (q_f, g_f) = (ev.q.to_frac128(), Frac128::from_int(sw.grid_div));
-                let qg = q_f * g_f;
-                if is_pow2_i128(qg.den) && qg.den > 2 {
-                    let qf = Frac128::from_int(q_f.floor_i64());
-                    if let Ok(nq) =
-                        Rational::from_frac_bounded(qf + swing_warp_frac(q_f - qf, Some(&sw)))
-                    {
-                        ev.q = nq;
-                    }
-                }
-            }
-        }
-        let mut cell_rems: HashMap<(i64, i64), Vec<Frac128>> = HashMap::new();
-        for ev in stage1
-            .iter()
-            .filter(|e| e.articulation != Articulation::Rest)
-        {
-            if let Some(sw) = effective_swing(&sw_by_ep, eid, ev.q, ev.swing_policy)
-                && sw.ratio == two_thirds
-            {
-                let qg = ev.q.to_frac128() * Frac128::from_int(sw.grid_div);
-                let c = qg.floor_i64();
-                cell_rems
-                    .entry((sw.grid_div, c))
-                    .or_default()
-                    .push(qg - Frac128::from_int(c));
-            }
-        }
-        for mut ev in stage1 {
-            if ev.articulation != Articulation::Rest
-                && let Some(sw) = effective_swing(&sw_by_ep, eid, ev.q, ev.swing_policy)
-                && sw.ratio == two_thirds
-            {
-                let g_f = Frac128::from_int(sw.grid_div);
-                let qg = ev.q.to_frac128() * g_f;
-                let c = qg.floor_i64();
-                let rem = qg - Frac128::from_int(c);
-                let has_p = cell_rems
-                    .get(&(sw.grid_div, c))
-                    .is_some_and(|rs| rs.iter().any(|r| r.den % 3 == 0 && *r != rem_2_3));
-                let tgt = if !has_p && rem == rem_2_3 {
-                    Some(rem_1_2)
-                } else if has_p && rem == rem_1_2 {
-                    Some(rem_2_3)
-                } else {
-                    None
-                };
-                if let Some(t) = tgt
-                    && let Ok(nq) = Rational::from_frac_bounded((Frac128::from_int(c) + t) / g_f)
-                {
-                    ev.q = nq;
-                }
-            }
-            ev_table.insert(ev.q, ev);
-        }
-    }
-
-    let mut bar_streams: BTreeMap<StreamId, Vec<BarCell>> = BTreeMap::new();
-    for (sid, ev_table) in &stream_map {
-        let &(ep, q_min, q_max, bq, _) = &ep_bounds[&sid.0];
+    let mut bar_stats: BarStatMap<'_> = BTreeMap::new();
+    for (sk, ev_map) in &stream_evs {
+        let Some(eff) = view.tl.eff_map.get(&sk.0) else {
+            continue;
+        };
+        let bq = gauge_bar_q(&eff.gauge);
         let (bf, mod_f) = (
             bq.to_frac128(),
-            Frac128::from_int(ep.gauge.downbeat_mod_q.unwrap_or(0)),
+            Frac128::from_int(eff.gauge.downbeat_mod_q.unwrap_or(0)),
         );
-        let mut cells = Vec::new();
-        for k in ((q_min.to_frac128() - mod_f) / bf).floor_i64()
-            ..((q_max.to_frac128() - mod_f) / bf).ceil_i64()
-        {
-            let cs_f = (mod_f + bf * Frac128::from_int(k)).max(q_min.to_frac128());
-            let ce_f = (mod_f + bf * Frac128::from_int(k + 1)).min(q_max.to_frac128());
-            if cs_f >= ce_f {
+        let bars: BTreeSet<i64> = ev_map
+            .keys()
+            .map(|q| ((q.to_frac128() - mod_f) / bf).floor_i64())
+            .collect();
+        for k in bars {
+            let (cs_f, ce_f) = (
+                mod_f + bf * Frac128::from_int(k),
+                mod_f + bf * Frac128::from_int(k + 1),
+            );
+            if cs_f < eff.q_min.to_frac128() || ce_f > eff.q_max.to_frac128() {
                 continue;
             }
             let (Ok(cs), Ok(ce)) = (
@@ -1464,237 +1085,81 @@ pub fn canonicalize_l2(doc: &RhythmGrammarDoc) -> RhythmGrammarDoc {
             ) else {
                 continue;
             };
-            let raw_evs: Vec<StreamEv> = ev_table
-                .range(cs..ce)
-                .filter(|(_, e)| e.resolves_epoch_id.is_none())
-                .map(|(_, e)| e.clone())
+            let raw: Vec<_> = ev_map.range(cs..ce).collect();
+            let has_sp = raw.iter().any(|(_, e)| e.5);
+            let bar_evs: Vec<_> = raw
+                .into_iter()
+                .filter(|(_, e)| e.0.1 != Articulation::Mute)
                 .collect();
-            let pol = raw_evs
-                .first()
-                .map_or(SwingPolicy::Inherit, |e| e.swing_policy);
-            let is_full = ce_f - cs_f == bf && raw_evs.iter().all(|e| e.swing_policy == pol);
-            let mut full_slots = StructMap::new();
-            if is_full {
-                for e in raw_evs
+            if bar_evs.is_empty()
+                || bar_evs
                     .iter()
-                    .filter(|e| e.articulation != Articulation::Rest || e.q.is_integer())
-                {
-                    let dq = Rational::from_frac_bounded(e.q.to_frac128() - cs_f)
-                        .unwrap_or(Rational::ZERO);
-                    let rel = e.resolves_beat_q.and_then(|r| {
-                        Rational::from_frac_bounded(r.to_frac128() - e.q.to_frac128()).ok()
-                    });
-                    full_slots.insert(dq, (e.salience, e.articulation, rel));
-                }
-            }
-            cells.push(BarCell {
-                q_start: cs,
-                q_end: ce,
-                bar_q: bq,
-                is_full,
-                swing_policy: pol,
-                full_slots,
-                raw_evs,
-            });
-        }
-        bar_streams.insert(sid.clone(), cells);
-    }
-
-    let try_2bar = |cells: &[BarCell], idx: usize| -> Option<(SkelKey, SkelKey, SkelKey)> {
-        let (c0, c1) = (cells.get(idx)?, cells.get(idx + 1)?);
-        if !c0.is_full
-            || !c1.is_full
-            || c0.q_end != c1.q_start
-            || c0.swing_policy != c1.swing_policy
-        {
-            return None;
-        }
-        if c0.full_slots.is_empty()
-            || c1.full_slots.is_empty()
-            || delta_struct_count(&c0.full_slots, &c1.full_slots) <= 2
-        {
-            return None;
-        }
-        let bf = c0.bar_q.to_frac128();
-        let len2 = Rational::from_frac_bounded(bf * Frac128::from_int(2)).ok()?;
-        let s2 = combine_2bar_slots(&c0.full_slots, &c1.full_slots, bf);
-        is_aperiodic_slots(len2, Some(c0.bar_q), &s2).then(|| {
-            (
-                (len2, s2),
-                (c0.bar_q, c0.full_slots.clone()),
-                (c1.bar_q, c1.full_slots.clone()),
-            )
-        })
-    };
-
-    let mut cand_2bar_counts: BTreeMap<(SkelKey, SkelKey, SkelKey), BTreeMap<String, i64>> =
-        BTreeMap::new();
-    let mut unpaired_1bar: BTreeMap<SkelKey, BTreeMap<String, i64>> = BTreeMap::new();
-    for (sid, cells) in &bar_streams {
-        let (skey, mut idx) = (sound_bucket_key(sid.1.as_deref(), sid.2), 0);
-        while idx < cells.len() {
-            if let Some(triple) = try_2bar(cells, idx) {
-                *cand_2bar_counts
-                    .entry(triple)
-                    .or_default()
-                    .entry(skey.clone())
-                    .or_insert(0) += 1;
-                idx += 2;
-            } else {
-                if cells[idx].is_full && !cells[idx].full_slots.is_empty() {
-                    *unpaired_1bar
-                        .entry((cells[idx].bar_q, cells[idx].full_slots.clone()))
-                        .or_default()
-                        .entry(skey.clone())
-                        .or_insert(0) += 1;
-                }
-                idx += 1;
-            }
-        }
-    }
-
-    let promoted_2bar: BTreeSet<SkelKey> = cand_2bar_counts
-        .into_iter()
-        .filter(|((_, k0, k1), by_s)| {
-            by_s.values().any(|&c| c >= 2)
-                && !unpaired_1bar
-                    .get(k0)
-                    .is_some_and(|m| m.values().any(|&c| c >= 2))
-                && !unpaired_1bar
-                    .get(k1)
-                    .is_some_and(|m| m.values().any(|&c| c >= 2))
-        })
-        .map(|((k2, _, _), _)| k2)
-        .collect();
-    let mut promoted = promoted_2bar.clone();
-    let mut final_1bar: BTreeMap<SkelKey, BTreeMap<String, i64>> = BTreeMap::new();
-    let mut skel_offs: BTreeMap<(SkelKey, Rational), Vec<i64>> = BTreeMap::new();
-    let mut record_offs = |sk: &SkelKey, q0: Rational, evs: &[StreamEv]| {
-        for e in evs
-            .iter()
-            .filter(|e| e.articulation != Articulation::Rest || e.q.is_integer())
-        {
-            let dq = Rational::from_frac_bounded(e.q.to_frac128() - q0.to_frac128())
-                .unwrap_or(Rational::ZERO);
-            skel_offs
-                .entry((sk.clone(), dq))
-                .or_default()
-                .push(e.offset_us);
-        }
-    };
-
-    for (sid, cells) in &bar_streams {
-        let (skey, mut idx) = (sound_bucket_key(sid.1.as_deref(), sid.2), 0);
-        while idx < cells.len() {
-            if let Some((k2, _, _)) =
-                try_2bar(cells, idx).filter(|(k2, _, _)| promoted_2bar.contains(k2))
+                    .any(|(_, e)| e.3 || e.0.3 != bar_evs[0].1.0.3)
             {
-                record_offs(&k2, cells[idx].q_start, &cells[idx].raw_evs);
-                record_offs(&k2, cells[idx].q_start, &cells[idx + 1].raw_evs);
-                idx += 2;
-            } else {
-                let c0 = &cells[idx];
-                if c0.is_full && !c0.full_slots.is_empty() {
-                    let k1 = (c0.bar_q, c0.full_slots.clone());
-                    *final_1bar
-                        .entry(k1.clone())
-                        .or_default()
-                        .entry(skey.clone())
-                        .or_insert(0) += 1;
-                    record_offs(&k1, c0.q_start, &c0.raw_evs);
-                }
-                idx += 1;
+                continue;
             }
+            let mut bar_slots = StructMap::new();
+            for &(&q, ev) in &bar_evs {
+                let (sal, art, res_q, _) = ev.0;
+                if art != Articulation::Rest || q.is_integer() {
+                    let dq = Rational::from_frac_bounded(q.to_frac128() - cs_f)
+                        .unwrap_or(Rational::ZERO);
+                    bar_slots.insert(dq, (sal, art, rel_dq(res_q, q)));
+                }
+            }
+            if bar_slots.is_empty() {
+                continue;
+            }
+            let cov_2b = (!has_sp
+                && bar_evs[0].1.4.is_some()
+                && bar_evs.iter().all(|(_, e)| e.4 == bar_evs[0].1.4))
+            .then_some(bar_evs[0].1.4)
+            .flatten();
+            let entry = bar_stats.entry((sk.1.clone(), bq, bar_slots)).or_default();
+            entry.0 += 1;
+            entry.1 |= has_sp;
+            *entry.2.entry(cov_2b).or_insert(0) += 1;
         }
     }
-    promoted.extend(
-        final_1bar
-            .into_iter()
-            .filter(|(_, m)| m.values().any(|&c| c >= 2))
-            .map(|(k, _)| k),
-    );
-
-    let mut new_motifs: BTreeMap<String, MotifDef> = preserved_polymetric
-        .iter()
-        .filter_map(|i| {
-            doc.base_l2
-                .motifs
-                .get(&i.motif_id)
-                .map(|m| (m.id.clone(), m.clone()))
-        })
-        .collect();
-    let mut skel_to_mid: BTreeMap<SkelKey, String> = BTreeMap::new();
-    for sk in &promoted {
-        let (lq, slots) = sk;
-        let evs: Vec<MotifEvent> = slots
-            .iter()
-            .map(|(&dq, &(sal, art, rel_res))| {
-                let mut offs = skel_offs
-                    .get(&(sk.clone(), dq))
-                    .cloned()
-                    .unwrap_or_else(|| vec![0]);
-                offs.sort_unstable();
-                MotifEvent {
-                    dq,
-                    salience: sal,
-                    articulation: art,
-                    resolves_dq: rel_res.and_then(|r| {
-                        Rational::from_frac_bounded(dq.to_frac128() + r.to_frac128()).ok()
-                    }),
-                    weight: None,
-                    offset_us: offs[(offs.len() - 1) / 2],
-                }
-            })
-            .collect();
-        let bytes = serde_json::to_vec(&(*lq, Rational::ZERO, &evs)).expect("motif serializes");
-        let mid = format!("m_{}", &sha256_hex16(&bytes)[..12]);
-        skel_to_mid.insert(sk.clone(), mid.clone());
-        new_motifs.insert(
-            mid.clone(),
-            MotifDef {
-                id: mid,
-                length_q: *lq,
-                events: evs,
-                lead_in_q: Rational::ZERO,
-            },
-        );
+    for ((sk_name, _, _), (cnt, any_sp, _)) in &bar_stats {
+        if *cnt >= 2 && *any_sp {
+            cnf_err!(
+                errs,
+                "CNF-5.2 F01: recurring bar (reuse={cnt} >= 2) on '{sk_name}' must be a MotifDef"
+            );
+        }
     }
-
-    let (mut new_insts, mut new_sparse) = (preserved_polymetric, Vec::new());
-    let (mut inst_seq, mut sp_seq) = (0usize, 0usize);
-
-    let has_sources = !doc.base_l2.sources.is_empty();
-    for ep_id in &ep_order {
-        for (sid, cells) in bar_streams.iter().filter(|(k, _)| &k.0 == ep_id) {
-            segment_stream_dp(
-                sid,
-                cells,
-                &new_motifs,
-                &skel_to_mid,
-                has_sources,
-                &mut inst_seq,
-                &mut sp_seq,
-                &mut new_insts,
-                &mut new_sparse,
+    for (mid, bq, h0, h1) in two_bar_halves {
+        let recurs = doc.base_l2.motifs.values().any(|o| {
+            o.id != mid && o.length_q == bq && (slots_by_m[&o.id] == h0 || slots_by_m[&o.id] == h1)
+        }) || bar_stats.iter().any(|((_, sbq, slots), (cnt, _, by_2b))| {
+            *sbq == bq
+                && (slots == &h0 || slots == &h1)
+                && cnt.saturating_sub(by_2b.get(&Some(mid)).copied().unwrap_or(0)) >= 2
+        });
+        if recurs {
+            cnf_err!(
+                errs,
+                "CNF-3.3 F01: 2-bar motif '{mid}' has recurring 1-bar half"
             );
         }
     }
 
-    for sev in doc
-        .base_l2
-        .sparse_events
-        .iter()
-        .filter(|s| s.resolves_epoch_id.is_some())
-    {
-        let mut cs = sev.clone();
-        cs.id = format!("sp_{sp_seq}");
-        sp_seq += 1;
-        new_sparse.push(cs);
+    let (rem_2_3, rem_1_2) = (Frac128::new(2, 3), Frac128::new(1, 2));
+    for (((eid, sk), g, cell), rems) in stream_2_3_cells {
+        let has_partner = rems.iter().any(|r| r.den % 3 == 0 && *r != rem_2_3);
+        if !has_partner && rems.contains(&rem_2_3) {
+            cnf_err!(
+                errs,
+                "CNF-6a F02: bare 2/3 in ({eid}, {sk}, g={g}, cell={cell})"
+            );
+        }
+        if has_partner && rems.contains(&rem_1_2) {
+            cnf_err!(
+                errs,
+                "CNF-6a F02: mixed 1/2 and 1/3 in ({eid}, {sk}, g={g}, cell={cell})"
+            );
+        }
     }
-    let active_mids: HashSet<&str> = new_insts.iter().map(|i| i.motif_id.as_str()).collect();
-    new_motifs.retain(|k, _| active_mids.contains(k.as_str()));
-    out.base_l2.motifs = new_motifs;
-    out.base_l2.instances = new_insts;
-    out.base_l2.sparse_events = new_sparse;
-    out
+    errs
 }

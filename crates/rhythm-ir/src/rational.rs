@@ -77,15 +77,20 @@ impl Frac128 {
     }
 
     pub fn floor_half_up(self) -> i64 {
-        ((2 * self.num + self.den).div_euclid(2 * self.den)) as i64
+        (2 * self.num + self.den)
+            .div_euclid(2 * self.den)
+            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
     }
 
     pub fn floor_i64(self) -> i64 {
-        self.num.div_euclid(self.den) as i64
+        self.num
+            .div_euclid(self.den)
+            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
     }
 
     pub fn ceil_i64(self) -> i64 {
-        (-((-self.num).div_euclid(self.den))) as i64
+        (-((-self.num).div_euclid(self.den))).clamp(i128::from(i64::MIN), i128::from(i64::MAX))
+            as i64
     }
 
     pub fn to_f64(self) -> f64 {
@@ -489,4 +494,20 @@ impl ExactUs {
             den: self.den,
         }
     }
+}
+
+pub(crate) fn frac_rem_euclid(a: Frac128, m: Frac128) -> Frac128 {
+    if m.num <= 0 {
+        return Frac128::ZERO;
+    }
+    let q = a / m;
+    a - m * Frac128 {
+        num: q.num.div_euclid(q.den),
+        den: 1,
+    }
+}
+
+pub(crate) fn rat_rem_euclid(a: Rational, m: Rational) -> Rational {
+    Rational::from_frac_bounded(frac_rem_euclid(a.to_frac128(), m.to_frac128()))
+        .unwrap_or(Rational::ZERO)
 }

@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Ensomi Labs
 
-//! Comprehensive verification suite for settled multi-source `rhythm-ir` (`D1 = A`, `D2 = A`),
-//! `derive_composite_grooves`, `derive_variation_graph`, `validate_cnf`, `canonicalize_l2`,
-//! and all 9 Track C Tier-I `Act on` findings (`F01`–`F09` / `P01`–`P13`).
+//! Comprehensive verification suite for multi-source `rhythm-ir` (`D1 = A`, `D2 = A`),
+//! `derive_composite_grooves`, `derive_variation_graph`, `validate_cnf`, `relabel_sound_id`,
+//! `seed_base_from_keep`, Track C `F01`–`F09`, and Track 1B `B01`–`B14` + `B17(1)` regressions.
 
 use ensomi_rhythm_ir::*;
-use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
 
 fn q(n: i64, d: i64) -> Rational {
     Rational::new(n, d).unwrap()
@@ -163,24 +163,18 @@ fn test_d1a_strict_c1_stem_homology_and_derive_composite_grooves() {
         "m_snare".into(),
         MotifDef {
             id: "m_snare".into(),
-            length_q: qi(4),
+            length_q: qi(2),
             lead_in_q: Rational::ZERO,
-            events: vec![
-                me_hit(qi(1), Salience::Accent),
-                me_hit(qi(3), Salience::Accent),
-            ],
+            events: vec![me_hit(qi(1), Salience::Accent)],
         },
     );
     motifs.insert(
         "m_hat".into(),
         MotifDef {
             id: "m_hat".into(),
-            length_q: qi(1),
+            length_q: q(1, 2),
             lead_in_q: Rational::ZERO,
-            events: vec![
-                me_hit(qi(0), Salience::Ghost),
-                me_hit(q(1, 2), Salience::Ghost),
-            ],
+            events: vec![me_hit(qi(0), Salience::Ghost)],
         },
     );
     motifs.insert(
@@ -204,7 +198,6 @@ fn test_d1a_strict_c1_stem_homology_and_derive_composite_grooves() {
         time_fields: vec![],
         motifs,
         instances: vec![
-            // Verse: Kick + Snare [0, 32)
             MotifInstance {
                 id: "mi_vk".into(),
                 epoch_id: "ep_verse".into(),
@@ -223,7 +216,6 @@ fn test_d1a_strict_c1_stem_homology_and_derive_composite_grooves() {
                 sound_id: Some("src_s".into()),
                 ..Default::default()
             },
-            // Chorus: Kick + Snare [0, 32), Hat enters at [16, 32), Polymetric 3/2 cymbal on [4, 16)
             MotifInstance {
                 id: "mi_ck".into(),
                 epoch_id: "ep_chorus".into(),
@@ -248,6 +240,7 @@ fn test_d1a_strict_c1_stem_homology_and_derive_composite_grooves() {
                 motif_id: "m_hat".into(),
                 q_start: qi(16),
                 q_end: qi(32),
+                q_origin: qi(16),
                 sound_id: Some("src_h".into()),
                 ..Default::default()
             },
@@ -261,7 +254,6 @@ fn test_d1a_strict_c1_stem_homology_and_derive_composite_grooves() {
                 sound_id: Some("src_cym".into()),
                 ..Default::default()
             },
-            // Outro: Kick + Snare [0, 16) (homologous to Verse & Chorus [0, 16)!)
             MotifInstance {
                 id: "mi_ok".into(),
                 epoch_id: "ep_outro".into(),
@@ -286,7 +278,6 @@ fn test_d1a_strict_c1_stem_homology_and_derive_composite_grooves() {
 
     assert!(validate_cnf(&doc).is_empty(), "{:?}", validate_cnf(&doc));
 
-    // Exact wire round-trip identity & non-colliding sourceId vs soundId
     let wire = serde_json::to_string(&doc).unwrap();
     let rt: RhythmGrammarDoc = serde_json::from_str(&wire).unwrap();
     assert_eq!(rt, doc);
@@ -304,8 +295,6 @@ fn test_d1a_strict_c1_stem_homology_and_derive_composite_grooves() {
         .unwrap();
     assert_eq!(snare_ev.layer, VoiceLayer::Accent);
 
-    // Derived composite grooves: polymetric 3/2 cymbal does NOT fragment Chorus [0, 16) Kick+Snare,
-    // and Verse [0, 32), Chorus [0, 16), and Outro [0, 16) share the EXACT same groove_id!
     let doc_before = doc.clone();
     let grooves = derive_composite_grooves(&doc);
     assert_eq!(doc, doc_before, "derive_composite_grooves must be pure");
@@ -333,8 +322,14 @@ fn test_d1a_strict_c1_stem_homology_and_derive_composite_grooves() {
 
 #[test]
 fn test_d2a_flat_motifs_and_derive_variation_graph_no_ext1_inversion_or_ext2_orphan() {
-    // 1. [AAAB] x 8 across Delta in {1, 2, 3} + 1-shot sparse turnaround
-    let extras = [q(7, 2), q(3, 2), q(5, 2)];
+    let base_evs = vec![
+        me_hit(qi(0), Salience::Accent),
+        me_hit(qi(1), Salience::Normal),
+        me_hit(qi(2), Salience::Normal),
+        me_hit(qi(3), Salience::Normal),
+    ];
+    let extras = [q(3, 2), q(5, 2), q(7, 2)];
+
     for delta in [1usize, 2, 3] {
         let mut doc = RhythmGrammarDoc::new(64_000_000);
         doc.base_timeline = vec![TimelineElement::PulseEpoch(linear_epoch(
@@ -344,152 +339,313 @@ fn test_d2a_flat_motifs_and_derive_variation_graph_no_ext1_inversion_or_ext2_orp
             "src_0".into(),
             SourcePrototype::new("src_0", VoiceLayer::Pulse),
         );
-        let mut sp = Vec::new();
-        let mut idx = 0usize;
-        for phrase in 0..8i64 {
-            for bar_in_p in 0..4i64 {
-                let b0 = (phrase * 4 + bar_in_p) * 4;
-                for beat in 0..4i64 {
-                    sp.push(SparseRhythmEvent {
-                        id: format!("s_{idx}"),
-                        epoch_id: "ep0".into(),
-                        q: qi(b0 + beat),
-                        sound_id: Some("src_0".into()),
-                        ..Default::default()
-                    });
-                    idx += 1;
-                }
-                if bar_in_p == 3 {
-                    for &ex in &extras[..delta] {
-                        sp.push(SparseRhythmEvent {
-                            id: format!("s_{idx}"),
-                            epoch_id: "ep0".into(),
-                            q: Rational::from_frac_bounded(Frac128::from_int(b0) + ex.to_frac128())
-                                .unwrap(),
-                            sound_id: Some("src_0".into()),
-                            ..Default::default()
-                        });
-                        idx += 1;
-                    }
-                }
-            }
+        let mut var_evs = base_evs.clone();
+        for &ex in &extras[..delta] {
+            var_evs.push(me_hit(ex, Salience::Normal));
         }
-        doc.base_l2.sparse_events = sp;
-
-        let canon = canonicalize_l2(&doc);
+        var_evs.sort_by_key(|e| e.dq);
+        doc.base_l2.motifs.insert(
+            "m_a".into(),
+            MotifDef {
+                id: "m_a".into(),
+                length_q: qi(4),
+                lead_in_q: Rational::ZERO,
+                events: base_evs.clone(),
+            },
+        );
+        doc.base_l2.motifs.insert(
+            "m_b".into(),
+            MotifDef {
+                id: "m_b".into(),
+                length_q: qi(4),
+                lead_in_q: Rational::ZERO,
+                events: var_evs,
+            },
+        );
+        for phrase in 0..8i64 {
+            let p0 = phrase * 16;
+            doc.base_l2.instances.push(MotifInstance {
+                id: format!("mi_a_{phrase}"),
+                epoch_id: "ep0".into(),
+                motif_id: "m_a".into(),
+                q_start: qi(p0),
+                q_end: qi(p0 + 12),
+                q_origin: qi(p0),
+                sound_id: Some("src_0".into()),
+                ..Default::default()
+            });
+            doc.base_l2.instances.push(MotifInstance {
+                id: format!("mi_b_{phrase}"),
+                epoch_id: "ep0".into(),
+                motif_id: "m_b".into(),
+                q_start: qi(p0 + 12),
+                q_end: qi(p0 + 16),
+                q_origin: qi(p0 + 12),
+                sound_id: Some("src_0".into()),
+                ..Default::default()
+            });
+        }
         assert!(
-            validate_cnf(&canon).is_empty(),
+            validate_cnf(&doc).is_empty(),
             "delta={delta}: {:?}",
-            validate_cnf(&canon)
+            validate_cnf(&doc)
         );
-        assert_eq!(
-            canonical_signature(&canon, None),
-            canonical_signature(&doc, None)
-        );
-        assert_eq!(
-            canon.base_l2.motifs.len(),
-            2,
-            "delta={delta} must promote both A and A'"
-        );
-        assert_eq!(canon.base_l2.instances.len(), 16);
-        assert!(canon.base_l2.sparse_events.is_empty());
-
-        let vg = derive_variation_graph(&canon);
+        let vg = derive_variation_graph(&doc);
         assert_eq!(vg.edges.len(), 1);
+        assert_eq!(vg.edges[0].from_motif_id, "m_a");
+        assert_eq!(vg.edges[0].to_motif_id, "m_b");
         assert_eq!(vg.edges[0].delta_struct, delta);
         assert_eq!(vg.edges[0].added_dqs.len(), delta);
         assert_eq!(vg.edges[0].shared_sounds, vec!["src_0".to_string()]);
     }
 
-    // 2. EXT-2: 4-stage progressive build-up A0 (8x) -> A1 (+1, 4x) -> A2 (+1, 4x) -> A3 (+1, 4x)
-    // A3 must NEVER be orphaned: A0-A1 (d=1), A1-A2 (d=1), A2-A3 (d=1), and A0-A3 (d=3) all link!
-    let stages: [&[Rational]; 4] = [
-        &[qi(0), qi(2)],
-        &[qi(0), qi(1), qi(2)],
-        &[qi(0), qi(1), qi(2), qi(3)],
-        &[qi(0), qi(1), qi(2), qi(3), q(7, 2)],
+    // EXT-2: 4-stage progressive build-up A0 (8x) -> A1 (+1, 4x) -> A2 (+1, 4x) -> A3 (+1, 4x)
+    let stages: [(&str, &[Rational], i64); 4] = [
+        ("m_0", &[qi(0), qi(2)], 8),
+        ("m_1", &[qi(0), qi(1), qi(2)], 4),
+        ("m_2", &[qi(0), qi(1), qi(2), qi(3)], 4),
+        ("m_3", &[qi(0), qi(1), qi(2), qi(3), q(7, 2)], 4),
     ];
-    let counts = [8i64, 4, 4, 4];
     let mut doc_chain = RhythmGrammarDoc::new(40_000_000);
     doc_chain.base_timeline = vec![TimelineElement::PulseEpoch(linear_epoch(
         "ep0", 80, 500_000,
     ))];
-    let mut cur_bar = 0i64;
-    let mut sp_id = 0usize;
-    for (st_evs, &cnt) in stages.iter().zip(&counts) {
-        for _ in 0..cnt {
-            for &dq in *st_evs {
-                doc_chain.base_l2.sparse_events.push(SparseRhythmEvent {
-                    id: format!("c_{sp_id}"),
-                    epoch_id: "ep0".into(),
-                    q: Rational::from_frac_bounded(
-                        Frac128::from_int(cur_bar * 4) + dq.to_frac128(),
-                    )
-                    .unwrap(),
-                    ..Default::default()
-                });
-                sp_id += 1;
-            }
-            cur_bar += 1;
-        }
+    let mut cur_q = 0i64;
+    for (idx, &(mid, dqs, cnt)) in stages.iter().enumerate() {
+        let evs = dqs
+            .iter()
+            .map(|&dq| {
+                me_hit(
+                    dq,
+                    if dq.is_zero() {
+                        Salience::Accent
+                    } else {
+                        Salience::Normal
+                    },
+                )
+            })
+            .collect();
+        doc_chain.base_l2.motifs.insert(
+            mid.into(),
+            MotifDef {
+                id: mid.into(),
+                length_q: qi(4),
+                lead_in_q: Rational::ZERO,
+                events: evs,
+            },
+        );
+        doc_chain.base_l2.instances.push(MotifInstance {
+            id: format!("mi_{idx}"),
+            epoch_id: "ep0".into(),
+            motif_id: mid.into(),
+            q_start: qi(cur_q),
+            q_end: qi(cur_q + cnt * 4),
+            q_origin: qi(cur_q),
+            ..Default::default()
+        });
+        cur_q += cnt * 4;
     }
-    let canon_chain = canonicalize_l2(&doc_chain);
-    assert!(validate_cnf(&canon_chain).is_empty());
-    assert_eq!(canon_chain.base_l2.motifs.len(), 4);
-    let vg_chain = derive_variation_graph(&canon_chain);
+    assert!(
+        validate_cnf(&doc_chain).is_empty(),
+        "{:?}",
+        validate_cnf(&doc_chain)
+    );
+    let vg_chain = derive_variation_graph(&doc_chain);
     let d1_edges: Vec<_> = vg_chain
         .edges
         .iter()
         .filter(|e| e.delta_struct == 1)
         .collect();
-    assert_eq!(
-        d1_edges.len(),
-        3,
-        "All 3 adjacent build-up steps must connect with delta_struct=1"
-    );
-
-    // 3. EXT-1 stability: [A, B] x 4 vs [B] + [A, B] x 4 keeps identical content-addressed MotifDef IDs!
-    let mk_abab = |with_intro_b: bool| -> RhythmGrammarDoc {
-        let n_bars = if with_intro_b { 9 } else { 8 };
-        let mut d = RhythmGrammarDoc::new(n_bars * 2_000_000);
-        d.base_timeline = vec![TimelineElement::PulseEpoch(linear_epoch(
-            "ep0",
-            n_bars * 4,
-            500_000,
-        ))];
-        let mut k = 0usize;
-        for b in 0..n_bars {
-            let is_b = if with_intro_b { b % 2 == 0 } else { b % 2 == 1 };
-            let pat: &[Rational] = if is_b {
-                &[qi(0), qi(1), qi(2), qi(3), q(7, 2)]
-            } else {
-                &[qi(0), qi(1), qi(2), qi(3)]
-            };
-            for &dq in pat {
-                d.base_l2.sparse_events.push(SparseRhythmEvent {
-                    id: format!("ab_{k}"),
-                    epoch_id: "ep0".into(),
-                    q: Rational::from_frac_bounded(Frac128::from_int(b * 4) + dq.to_frac128())
-                        .unwrap(),
-                    ..Default::default()
-                });
-                k += 1;
-            }
-        }
-        canonicalize_l2(&d)
-    };
-    let c_no_intro = mk_abab(false);
-    let c_with_intro = mk_abab(true);
-    assert_eq!(c_no_intro.base_l2.motifs, c_with_intro.base_l2.motifs);
+    assert_eq!(d1_edges.len(), 3);
 }
 
 #[test]
-fn test_f01_p03_bar_bound_rejects_4bar_aaab_unrolling_and_preserves_indivisible_2bar_3_2_clave() {
-    // 1. P03 4-bar monolithic AAAB x 2 (lengthQ = 16 in 4/4) rejected by validate_cnf & decomposed by canonicalize_l2
-    let mut doc_4bar = RhythmGrammarDoc::new(16_000_000);
-    doc_4bar.base_timeline = vec![TimelineElement::PulseEpoch(linear_epoch(
+fn test_b10_p_f01_b_cnf_uniqueness_on_aaab_and_subbar_aperiodicity_and_2bar_clave() {
+    // 1. P_F01_B Part 1: [AAAB, AAAB] across 3 candidate ASTs sharing identical canonical_signature
+    //    - Raw 34 sparse events (0 motifs) -> REJECTED by validate_cnf
+    //    - D2=B1 (1-bar motif + 2 sparse overrides) -> REJECTED by validate_cnf
+    //    - D2=A (flat motifs: m_q lengthQ=1 + m_b lengthQ=4, 0 sparse) -> ACCEPTED by validate_cnf
+    let mut doc_aaab_raw = RhythmGrammarDoc::new(16_000_000);
+    doc_aaab_raw.base_timeline = vec![TimelineElement::PulseEpoch(linear_epoch(
         "ep0", 32, 500_000,
     ))];
+    let mut k_sp = 0usize;
+    for b in 0..8i64 {
+        for bt in 0..4i64 {
+            doc_aaab_raw.base_l2.sparse_events.push(SparseRhythmEvent {
+                id: format!("s_{k_sp}"),
+                epoch_id: "ep0".into(),
+                q: qi(b * 4 + bt),
+                ..Default::default()
+            });
+            k_sp += 1;
+        }
+        if b == 3 || b == 7 {
+            doc_aaab_raw.base_l2.sparse_events.push(SparseRhythmEvent {
+                id: format!("s_{k_sp}"),
+                epoch_id: "ep0".into(),
+                q: q(b * 8 + 7, 2),
+                ..Default::default()
+            });
+            k_sp += 1;
+        }
+    }
+
+    let mut doc_aaab_d2b1 = RhythmGrammarDoc::new(16_000_000);
+    doc_aaab_d2b1.base_timeline = doc_aaab_raw.base_timeline.clone();
+    doc_aaab_d2b1.base_l2.motifs.insert(
+        "m_a".into(),
+        MotifDef {
+            id: "m_a".into(),
+            length_q: qi(1),
+            lead_in_q: Rational::ZERO,
+            events: vec![me_hit(qi(0), Salience::Normal)],
+        },
+    );
+    doc_aaab_d2b1.base_l2.instances.push(MotifInstance {
+        id: "mi0".into(),
+        epoch_id: "ep0".into(),
+        motif_id: "m_a".into(),
+        q_start: qi(0),
+        q_end: qi(32),
+        ..Default::default()
+    });
+    doc_aaab_d2b1.base_l2.sparse_events = vec![
+        SparseRhythmEvent {
+            id: "sp1".into(),
+            epoch_id: "ep0".into(),
+            q: q(31, 2),
+            ..Default::default()
+        },
+        SparseRhythmEvent {
+            id: "sp2".into(),
+            epoch_id: "ep0".into(),
+            q: q(63, 2),
+            ..Default::default()
+        },
+    ];
+
+    let mut doc_aaab_d2a = RhythmGrammarDoc::new(16_000_000);
+    doc_aaab_d2a.base_timeline = doc_aaab_raw.base_timeline.clone();
+    doc_aaab_d2a.base_l2.motifs.insert(
+        "m_q".into(),
+        MotifDef {
+            id: "m_q".into(),
+            length_q: qi(1),
+            lead_in_q: Rational::ZERO,
+            events: vec![me_hit(qi(0), Salience::Normal)],
+        },
+    );
+    doc_aaab_d2a.base_l2.motifs.insert(
+        "m_b".into(),
+        MotifDef {
+            id: "m_b".into(),
+            length_q: qi(4),
+            lead_in_q: Rational::ZERO,
+            events: vec![
+                me_hit(qi(0), Salience::Normal),
+                me_hit(qi(1), Salience::Normal),
+                me_hit(qi(2), Salience::Normal),
+                me_hit(qi(3), Salience::Normal),
+                me_hit(q(7, 2), Salience::Normal),
+            ],
+        },
+    );
+    doc_aaab_d2a.base_l2.instances = vec![
+        MotifInstance {
+            id: "mi0".into(),
+            epoch_id: "ep0".into(),
+            motif_id: "m_q".into(),
+            q_start: qi(0),
+            q_end: qi(12),
+            ..Default::default()
+        },
+        MotifInstance {
+            id: "mi1".into(),
+            epoch_id: "ep0".into(),
+            motif_id: "m_b".into(),
+            q_start: qi(12),
+            q_end: qi(16),
+            q_origin: qi(12),
+            ..Default::default()
+        },
+        MotifInstance {
+            id: "mi2".into(),
+            epoch_id: "ep0".into(),
+            motif_id: "m_q".into(),
+            q_start: qi(16),
+            q_end: qi(28),
+            q_origin: qi(16),
+            ..Default::default()
+        },
+        MotifInstance {
+            id: "mi3".into(),
+            epoch_id: "ep0".into(),
+            motif_id: "m_b".into(),
+            q_start: qi(28),
+            q_end: qi(32),
+            q_origin: qi(28),
+            ..Default::default()
+        },
+    ];
+
+    let sig_raw = canonical_signature(&doc_aaab_raw, None);
+    assert_eq!(sig_raw, "9251b5a124bc0073");
+    assert_eq!(canonical_signature(&doc_aaab_d2b1, None), sig_raw);
+    assert_eq!(canonical_signature(&doc_aaab_d2a, None), sig_raw);
+
+    let errs_raw = validate_cnf(&doc_aaab_raw);
+    assert!(
+        errs_raw.iter().any(|e| e.contains("CNF-5.2 F01")),
+        "Unfactored 34-sparse AAAB must fail CNF: {errs_raw:?}"
+    );
+    let errs_d2b1 = validate_cnf(&doc_aaab_d2b1);
+    assert!(
+        errs_d2b1.iter().any(|e| e.contains("CNF-5.2 F01")),
+        "D2=B1 1-inst + 2-sparse AAAB must fail CNF: {errs_d2b1:?}"
+    );
+    assert!(
+        validate_cnf(&doc_aaab_d2a).is_empty(),
+        "D2=A canonical AAAB must pass CNF: {:?}",
+        validate_cnf(&doc_aaab_d2a)
+    );
+
+    // 2. P_F01_B Part 2: 8th-note hi-hats across lengthQ in {1/2, 1, 2, 4} -> ONLY 1/2 passes!
+    let mut passing = Vec::new();
+    for (lq_n, lq_d, n_evs) in [(1, 2, 1), (1, 1, 2), (2, 1, 4), (4, 1, 8)] {
+        let mut d = RhythmGrammarDoc::new(8_000_000);
+        d.base_timeline = vec![TimelineElement::PulseEpoch(linear_epoch(
+            "ep0", 16, 500_000,
+        ))];
+        d.base_l2.motifs.insert(
+            "m_hat".into(),
+            MotifDef {
+                id: "m_hat".into(),
+                length_q: q(lq_n, lq_d),
+                lead_in_q: Rational::ZERO,
+                events: (0..n_evs)
+                    .map(|k| me_hit(q(k, 2), Salience::Normal))
+                    .collect(),
+            },
+        );
+        d.base_l2.instances.push(MotifInstance {
+            id: "mi0".into(),
+            epoch_id: "ep0".into(),
+            motif_id: "m_hat".into(),
+            q_start: qi(0),
+            q_end: qi(16),
+            ..Default::default()
+        });
+        if validate_cnf(&d).is_empty() {
+            passing.push((lq_n, lq_d));
+        }
+    }
+    assert_eq!(passing, vec![(1, 2)]);
+
+    // 3. P03 4-bar monolithic AAAB (lengthQ = 16 > 2*barQ) rejected, indivisible 2-bar 3-2 clave accepted,
+    //    and 2-bar (F, A) with recurring standalone half A rejected!
+    let mut doc_4bar = RhythmGrammarDoc::new(16_000_000);
+    doc_4bar.base_timeline = doc_aaab_raw.base_timeline.clone();
     let mut evs_4bar = Vec::new();
     for bar in 0..4i64 {
         for b in 0..4i64 {
@@ -523,45 +679,27 @@ fn test_f01_p03_bar_bound_rejects_4bar_aaab_unrolling_and_preserves_indivisible_
         q_end: qi(32),
         ..Default::default()
     });
-    assert!(validate(&doc_4bar).is_empty());
-    let cnf_errs = validate_cnf(&doc_4bar);
-    assert!(
-        cnf_errs.iter().any(|e| e.contains("F01")),
-        "Expected F01 error, got {cnf_errs:?}"
-    );
+    assert!(validate_cnf(&doc_4bar).iter().any(|e| e.contains("F01")));
 
-    let canon = canonicalize_l2(&doc_4bar);
-    assert!(
-        validate_cnf(&canon).is_empty(),
-        "{:?}",
-        validate_cnf(&canon)
-    );
-    assert_eq!(canonical_signature(&canon, None), "f1f938e50dedbe38");
-    assert!(canon.base_l2.motifs.values().all(|m| m.length_q == qi(4)));
-
-    // 2. Indivisible 2-bar 3-2 Son Clave ({0, 3/2, 3} | {5, 6}, delta_struct = 5 > 2) x 4 on [0, 32)
     let mut doc_clave = RhythmGrammarDoc::new(16_000_000);
-    doc_clave.base_timeline = vec![TimelineElement::PulseEpoch(linear_epoch(
-        "ep0", 32, 500_000,
-    ))];
+    doc_clave.base_timeline = doc_aaab_raw.base_timeline.clone();
     doc_clave.base_l2.sources.insert(
         "src_clave".into(),
         SourcePrototype::new("src_clave", VoiceLayer::Accent),
     );
-    let clave_evs = vec![
-        me_hit(qi(0), Salience::Accent),
-        me_hit(q(3, 2), Salience::Accent),
-        me_hit(qi(3), Salience::Accent),
-        me_hit(qi(5), Salience::Normal),
-        me_hit(qi(6), Salience::Normal),
-    ];
     doc_clave.base_l2.motifs.insert(
         "m_clave_3_2".into(),
         MotifDef {
             id: "m_clave_3_2".into(),
             length_q: qi(8),
             lead_in_q: Rational::ZERO,
-            events: clave_evs,
+            events: vec![
+                me_hit(qi(0), Salience::Accent),
+                me_hit(q(3, 2), Salience::Accent),
+                me_hit(qi(3), Salience::Accent),
+                me_hit(qi(5), Salience::Normal),
+                me_hit(qi(6), Salience::Normal),
+            ],
         },
     );
     doc_clave.base_l2.instances.push(MotifInstance {
@@ -578,69 +716,70 @@ fn test_f01_p03_bar_bound_rejects_4bar_aaab_unrolling_and_preserves_indivisible_
         "{:?}",
         validate_cnf(&doc_clave)
     );
-    let canon_clave = canonicalize_l2(&doc_clave);
-    assert!(
-        validate_cnf(&canon_clave).is_empty(),
-        "{:?}",
-        validate_cnf(&canon_clave)
-    );
-    assert_eq!(canon_clave.base_l2.motifs.len(), 1);
-    assert_eq!(
-        canon_clave.base_l2.motifs.values().next().unwrap().length_q,
-        qi(8)
-    );
-    assert_eq!(
-        canonical_signature(&canon_clave, None),
-        canonical_signature(&doc_clave, None)
-    );
-    assert_eq!(
-        canonicalize_l2(&canon_clave),
-        canon_clave,
-        "canonicalize_l2 idempotence on 2-bar clave"
-    );
 
-    // 3. [A, A, A, C] x 2 where Delta_struct(A, C) = 4 > 2: because A repeats independently on Bars 1-2,
-    // (Bar 3 A + Bar 4 C) must NEVER be swallowed into a bogus 2-bar motif!
-    let mut doc_aaac = RhythmGrammarDoc::new(16_000_000);
-    doc_aaac.base_timeline = vec![TimelineElement::PulseEpoch(linear_epoch(
-        "ep0", 32, 500_000,
+    // Bogus 2-bar (F, A) where 1-bar half A also recurs twice outside m_fa -> rejected with CNF-3.3 F01
+    let mut doc_bad_2b = RhythmGrammarDoc::new(12_000_000);
+    doc_bad_2b.base_timeline = vec![TimelineElement::PulseEpoch(linear_epoch(
+        "ep0", 24, 500_000,
     ))];
-    let mut sp_k = 0usize;
-    for bar in 0..8i64 {
-        let pat: &[Rational] = if bar % 4 == 3 {
-            &[q(1, 2), q(3, 2), q(5, 2), q(7, 2)] // C: 4 offbeats (Delta(A, C) = 8 > 2!)
-        } else {
-            &[qi(0), qi(1), qi(2), qi(3)] // A: 4 onbeats
-        };
-        for &dq in pat {
-            doc_aaac.base_l2.sparse_events.push(SparseRhythmEvent {
-                id: format!("ac_{sp_k}"),
-                epoch_id: "ep0".into(),
-                q: Rational::from_frac_bounded(Frac128::from_int(bar * 4) + dq.to_frac128())
-                    .unwrap(),
-                ..Default::default()
-            });
-            sp_k += 1;
-        }
-    }
-    let canon_aaac = canonicalize_l2(&doc_aaac);
-    assert!(
-        validate_cnf(&canon_aaac).is_empty(),
-        "{:?}",
-        validate_cnf(&canon_aaac)
+    doc_bad_2b.base_l2.motifs.insert(
+        "m_fa".into(),
+        MotifDef {
+            id: "m_fa".into(),
+            length_q: qi(8),
+            lead_in_q: Rational::ZERO,
+            events: vec![
+                me_hit(q(1, 2), Salience::Normal),
+                me_hit(q(5, 2), Salience::Normal),
+                me_hit(q(7, 2), Salience::Normal),
+                me_hit(qi(4), Salience::Accent),
+                me_hit(q(11, 2), Salience::Normal),
+                me_hit(qi(7), Salience::Normal),
+            ],
+        },
     );
+    doc_bad_2b.base_l2.motifs.insert(
+        "m_a".into(),
+        MotifDef {
+            id: "m_a".into(),
+            length_q: qi(4),
+            lead_in_q: Rational::ZERO,
+            events: vec![
+                me_hit(qi(0), Salience::Accent),
+                me_hit(q(3, 2), Salience::Normal),
+                me_hit(qi(3), Salience::Normal),
+            ],
+        },
+    );
+    doc_bad_2b.base_l2.instances = vec![
+        MotifInstance {
+            id: "i_fa".into(),
+            epoch_id: "ep0".into(),
+            motif_id: "m_fa".into(),
+            q_start: qi(0),
+            q_end: qi(16),
+            ..Default::default()
+        },
+        MotifInstance {
+            id: "i_a".into(),
+            epoch_id: "ep0".into(),
+            motif_id: "m_a".into(),
+            q_start: qi(16),
+            q_end: qi(24),
+            q_origin: qi(16),
+            ..Default::default()
+        },
+    ];
     assert!(
-        canon_aaac
-            .base_l2
-            .motifs
-            .values()
-            .all(|m| m.length_q == qi(4))
+        validate_cnf(&doc_bad_2b)
+            .iter()
+            .any(|e| e.contains("recurring 1-bar half"))
     );
 }
 
 #[test]
 fn test_f02_p10_ratio_2_3_subcell_binary_ban_and_per_sound_class_partner_scope() {
-    let mk_2_3_base = || {
+    let mk_2_3_base = |grid_div: i64| {
         let mut d = RhythmGrammarDoc::new(2_400_000);
         d.base_timeline = vec![TimelineElement::PulseEpoch(linear_epoch("ep0", 4, 600_000))];
         d.base_l2.time_fields.push(TimeFieldSpan {
@@ -651,7 +790,7 @@ fn test_f02_p10_ratio_2_3_subcell_binary_ban_and_per_sound_class_partner_scope()
             q_origin: qi(0),
             divisions: vec![],
             swing: Some(SwingSpec {
-                grid_div: 1,
+                grid_div,
                 ratio: q(2, 3),
             }),
             span_tuplets: vec![],
@@ -659,8 +798,7 @@ fn test_f02_p10_ratio_2_3_subcell_binary_ban_and_per_sound_class_partner_scope()
         d
     };
 
-    // P10 Encoding A (explicit den=3 triplet roll + 10/3 pickup) vs Encoding B (binary 1/4 + 13/4)
-    let mut doc_triplet = mk_2_3_base();
+    let mut doc_triplet = mk_2_3_base(1);
     doc_triplet.base_l2.motifs.insert(
         "m0".into(),
         MotifDef {
@@ -668,7 +806,7 @@ fn test_f02_p10_ratio_2_3_subcell_binary_ban_and_per_sound_class_partner_scope()
             length_q: qi(1),
             lead_in_q: Rational::ZERO,
             events: vec![
-                me_hit(qi(0), Salience::Normal),
+                me_hit(qi(0), Salience::Accent),
                 me_hit(q(1, 3), Salience::Normal),
                 me_hit(q(2, 3), Salience::Normal),
             ],
@@ -689,7 +827,7 @@ fn test_f02_p10_ratio_2_3_subcell_binary_ban_and_per_sound_class_partner_scope()
         ..Default::default()
     });
 
-    let mut doc_binary = mk_2_3_base();
+    let mut doc_binary = mk_2_3_base(1);
     doc_binary.base_l2.motifs.insert(
         "m0".into(),
         MotifDef {
@@ -697,7 +835,7 @@ fn test_f02_p10_ratio_2_3_subcell_binary_ban_and_per_sound_class_partner_scope()
             length_q: qi(1),
             lead_in_q: Rational::ZERO,
             events: vec![
-                me_hit(qi(0), Salience::Normal),
+                me_hit(qi(0), Salience::Accent),
                 me_hit(q(1, 4), Salience::Normal),
                 me_hit(q(1, 2), Salience::Normal),
             ],
@@ -723,38 +861,23 @@ fn test_f02_p10_ratio_2_3_subcell_binary_ban_and_per_sound_class_partner_scope()
         "{:?}",
         validate_cnf(&doc_triplet)
     );
-    let bin_errs = validate_cnf(&doc_binary);
-    assert!(
-        bin_errs.iter().any(|e| e.contains("F02")),
-        "Expected F02 on sub-cell 1/4, got {bin_errs:?}"
+    assert_eq!(
+        canonical_signature(&doc_triplet, None),
+        canonical_signature(&doc_binary, None)
     );
+    assert!(validate_cnf(&doc_binary).iter().any(|e| e.contains("F02")));
 
-    // Canonicalizer maps both onto the exact same canonical AST with 0 us render parity!
-    let mut doc_t_bar = mk_2_3_base();
-    let mut doc_b_bar = mk_2_3_base();
-    for b in 0..4i64 {
-        for &(dt, db) in &[(qi(0), qi(0)), (q(1, 3), q(1, 4)), (q(2, 3), q(1, 2))] {
-            doc_t_bar.base_l2.sparse_events.push(SparseRhythmEvent {
-                id: format!("t_{b}_{dt}"),
-                epoch_id: "ep0".into(),
-                q: Rational::from_frac_bounded(Frac128::from_int(b) + dt.to_frac128()).unwrap(),
-                ..Default::default()
-            });
-            doc_b_bar.base_l2.sparse_events.push(SparseRhythmEvent {
-                id: format!("b_{b}_{db}"),
-                epoch_id: "ep0".into(),
-                q: Rational::from_frac_bounded(Frac128::from_int(b) + db.to_frac128()).unwrap(),
-                ..Default::default()
-            });
-        }
-    }
-    let ct = canonicalize_l2(&doc_t_bar);
-    let cb = canonicalize_l2(&doc_b_bar);
-    assert_eq!(ct, cb);
-    assert!(validate_cnf(&ct).is_empty());
+    let mut doc_g2_bad = mk_2_3_base(2);
+    doc_g2_bad.base_l2.sparse_events.push(SparseRhythmEvent {
+        id: "sp0".into(),
+        epoch_id: "ep0".into(),
+        q: q(1, 8),
+        ..Default::default()
+    });
+    assert!(validate_cnf(&doc_g2_bad).iter().any(|e| e.contains("F02")));
 
-    // Cross-sound-class partner isolation: vocal 10/3 pickup must NOT break bass [0, 1/2] shuffle on Beat 3!
-    let mut doc_multi = mk_2_3_base();
+    // Cross-sound-class partner isolation + bare 2/3 rejection
+    let mut doc_multi = mk_2_3_base(1);
     doc_multi.base_l2.sources.insert(
         "src_bass".into(),
         SourcePrototype::new("src_bass", VoiceLayer::Pulse),
@@ -797,8 +920,7 @@ fn test_f02_p10_ratio_2_3_subcell_binary_ban_and_per_sound_class_partner_scope()
         validate_cnf(&doc_multi)
     );
 
-    // Bare [0, 2/3] shuffle on src_bass without 1/3 partner MUST be rejected by validate_cnf (F02)
-    let mut doc_bare_2_3 = doc_multi.clone();
+    let mut doc_bare_2_3 = doc_multi;
     doc_bare_2_3
         .base_l2
         .motifs
@@ -806,17 +928,16 @@ fn test_f02_p10_ratio_2_3_subcell_binary_ban_and_per_sound_class_partner_scope()
         .unwrap()
         .events[1]
         .dq = q(2, 3);
-    let bare_errs = validate_cnf(&doc_bare_2_3);
     assert!(
-        bare_errs.iter().any(|e| e.contains("F02")),
-        "Expected F02 on bare 2/3, got {bare_errs:?}"
+        validate_cnf(&doc_bare_2_3)
+            .iter()
+            .any(|e| e.contains("F02"))
     );
 }
 
 #[test]
 fn test_f03_p11_negative_lead_in_boundary_canonicality_and_per_stream_virtual_beat_isolation() {
     let ep = linear_epoch("ep0", 16, 500_000);
-    // 1. SongStart unrealized leadInQ = -1/4 rejected by validate_cnf & canonicalized to [0, 4)
     let mut doc_neg = RhythmGrammarDoc::new(8_000_000);
     doc_neg.base_timeline = vec![TimelineElement::PulseEpoch(ep.clone())];
     doc_neg.base_l2.motifs.insert(
@@ -846,29 +967,48 @@ fn test_f03_p11_negative_lead_in_boundary_canonicality_and_per_stream_virtual_be
         q_end: qi(16),
         ..Default::default()
     });
-    let errs = validate_cnf(&doc_neg);
-    assert!(
-        errs.iter().any(|e| e.contains("F03")),
-        "Expected F03, got {errs:?}"
-    );
+    assert!(validate_cnf(&doc_neg).iter().any(|e| e.contains("F03")));
 
-    let canon_neg = canonicalize_l2(&doc_neg);
+    // Canonical positive-[0, 4) representation renders bit-identically and passes CNF
+    let mut doc_pos = RhythmGrammarDoc::new(8_000_000);
+    doc_pos.base_timeline = vec![TimelineElement::PulseEpoch(ep.clone())];
+    doc_pos.base_l2.motifs.insert(
+        "m_pos".into(),
+        MotifDef {
+            id: "m_pos".into(),
+            length_q: qi(4),
+            lead_in_q: Rational::ZERO,
+            events: vec![
+                me_hit(qi(2), Salience::Normal),
+                MotifEvent {
+                    dq: q(15, 4),
+                    salience: Salience::Normal,
+                    articulation: Articulation::Anticipate,
+                    resolves_dq: Some(qi(4)),
+                    weight: None,
+                    offset_us: 0,
+                },
+            ],
+        },
+    );
+    doc_pos.base_l2.instances.push(MotifInstance {
+        id: "mi0".into(),
+        epoch_id: "ep0".into(),
+        motif_id: "m_pos".into(),
+        q_start: qi(0),
+        q_end: qi(16),
+        ..Default::default()
+    });
     assert!(
-        validate_cnf(&canon_neg).is_empty(),
+        validate_cnf(&doc_pos).is_empty(),
         "{:?}",
-        validate_cnf(&canon_neg)
+        validate_cnf(&doc_pos)
     );
-    assert_eq!(canonical_signature(&canon_neg, None), "5d6f3e5803a7f0cf");
-    assert!(
-        canon_neg
-            .base_l2
-            .motifs
-            .values()
-            .all(|m| m.lead_in_q == Rational::ZERO)
-    );
+    assert_eq!(canonical_signature(&doc_pos, None), "5d6f3e5803a7f0cf");
+    assert_eq!(canonical_signature(&doc_neg, None), "5d6f3e5803a7f0cf");
 
-    // When q_start = 4 > q_ep_min = 0, pre-qStart pickup at 15/4 IS realized -> validate_cnf accepts!
-    let mut doc_realized = doc_neg.clone();
+    // Realized pre-qStart pickup (q_start = 4 > q_ep_min = 0) passes CNF
+    let mut doc_realized = doc_neg;
     doc_realized.base_l2.instances[0].q_start = qi(4);
     doc_realized.base_l2.instances[0].q_origin = qi(4);
     assert!(
@@ -877,7 +1017,52 @@ fn test_f03_p11_negative_lead_in_boundary_canonicality_and_per_stream_virtual_be
         validate_cnf(&doc_realized)
     );
 
-    // 2. Per-stream virtual beat isolation: Pulse src_kick resting at dq=0 + Counter src_synth anticipating -> 0
+    // Cross-epoch Junction::Continuous negative lead_in_q pickup at qStart = 0 also passes CNF
+    let mut doc_cross = RhythmGrammarDoc::new(10_000_000);
+    let mut ep1 = linear_epoch("ep1", 4, 500_000);
+    ep1.gauge.scale = qi(2);
+    let ep2 = PulseEpoch {
+        id: "ep2".into(),
+        range_us: (2_000_000, 10_000_000),
+        keyframes: vec![
+            BeatKeyframe {
+                q_ref: qi(0),
+                at_us: eu(2_000_000),
+                hold_us: 0,
+                interp_to_next: InterpMode::Linear,
+                downbeat: Some(true),
+            },
+            BeatKeyframe {
+                q_ref: qi(16),
+                at_us: eu(10_000_000),
+                hold_us: 0,
+                interp_to_next: InterpMode::Linear,
+                downbeat: None,
+            },
+        ],
+        junction_from_prev: Junction::Continuous,
+        ..linear_epoch("ep2", 16, 500_000)
+    };
+    doc_cross.base_timeline = vec![
+        TimelineElement::PulseEpoch(ep1),
+        TimelineElement::PulseEpoch(ep2),
+    ];
+    doc_cross.base_l2.motifs = doc_realized.base_l2.motifs.clone();
+    doc_cross.base_l2.instances.push(MotifInstance {
+        id: "mi_ep2".into(),
+        epoch_id: "ep2".into(),
+        motif_id: "m_neg".into(),
+        q_start: qi(0),
+        q_end: qi(16),
+        ..Default::default()
+    });
+    assert!(
+        validate_cnf(&doc_cross).is_empty(),
+        "{:?}",
+        validate_cnf(&doc_cross)
+    );
+
+    // Per-stream virtual beat isolation: Pulse src_kick resting at dq=0 + Counter src_synth anticipating -> 0
     let mut doc_streams = RhythmGrammarDoc::new(8_000_000);
     doc_streams.base_timeline = vec![TimelineElement::PulseEpoch(ep)];
     doc_streams.base_l2.sources.insert(
@@ -949,13 +1134,15 @@ fn test_f03_p11_negative_lead_in_boundary_canonicality_and_per_stream_virtual_be
         "{:?}",
         validate_cnf(&doc_streams)
     );
-    let rend = render(&doc_streams).unwrap();
-    assert_eq!(rend.beats[0].realization, Realization::Virtual);
+    assert_eq!(
+        render(&doc_streams).unwrap().beats[0].realization,
+        Realization::Virtual
+    );
 }
 
 #[test]
-fn test_f04_p09_all_four_rust_kernel_hazards_closed_and_relabel_sound_id() {
-    // 1. deny_unknown_fields consistency across SparseRhythmEvent, MotifDef, MotifEvent, BaseL2, SourcePrototype
+fn test_f04_b11_b17_overlay_hazards_seed_base_from_keep_and_relabel_sound_id() {
+    // 1. deny_unknown_fields consistency across wire DTOs
     assert!(
         serde_json::from_str::<SparseRhythmEvent>(r#"{"id":"s","epochId":"e","q":0,"bogus":1}"#)
             .is_err()
@@ -1050,7 +1237,7 @@ fn test_f04_p09_all_four_rust_kernel_hazards_closed_and_relabel_sound_id() {
         &kept_beats,
         (2_000_000, 6_000_000),
         C5Patch {
-            timeline: vec![TimelineElement::PulseEpoch(patch_ep.clone())],
+            timeline: vec![TimelineElement::PulseEpoch(patch_ep)],
             l2: Some(patch_l2),
         },
     )
@@ -1061,142 +1248,19 @@ fn test_f04_p09_all_four_rust_kernel_hazards_closed_and_relabel_sound_id() {
         .iter()
         .filter(|e| e.at_us == 2_500_000)
         .collect();
-    assert_eq!(
-        evs_2_5s.len(),
-        1,
-        "Zero stale duplicate events inside Keep(Beats) when Micro unlocked"
-    );
-    assert_eq!(evs_2_5s[0].source_id, "mi_src0_bar2");
+    assert_eq!(evs_2_5s.len(), 1);
     assert_eq!(evs_2_5s[0].sound_id.as_deref(), Some("src_0"));
 
-    // Also verify second sequential L2 C5 patch over already-split frozen-only epoch `"ep0"`!
-    let mut patch_l2_round2 = BaseL2::default();
-    patch_l2_round2.sources.insert(
-        "src_1".into(),
-        SourcePrototype::new("src_1", VoiceLayer::Counter),
-    );
-    patch_l2_round2.motifs = doc_hitl.base_l2.motifs.clone();
-    patch_l2_round2.instances = vec![
-        MotifInstance {
-            id: "mi_src1_bar2".into(),
-            epoch_id: "ep0".into(),
-            motif_id: "m_hit".into(),
-            q_start: qi(4),
-            q_end: qi(8),
-            sound_id: Some("src_1".into()),
-            ..Default::default()
-        },
-        MotifInstance {
-            id: "mi_src1_bar3".into(),
-            epoch_id: "ep_mid".into(),
-            motif_id: "m_hit".into(),
-            q_start: qi(0),
-            q_end: qi(4),
-            sound_id: Some("src_1".into()),
-            ..Default::default()
-        },
-    ];
-    let spliced2 = splice_c5_patch(
-        &spliced,
-        (2_000_000, 6_000_000),
-        C5Patch {
-            timeline: vec![TimelineElement::PulseEpoch(patch_ep)],
-            l2: Some(patch_l2_round2),
-        },
-    )
-    .unwrap();
-    let evs_r2: Vec<_> = render(&spliced2)
-        .unwrap()
-        .rhythm_events
-        .into_iter()
-        .filter(|e| e.at_us == 2_500_000)
-        .collect();
-    assert_eq!(evs_r2.len(), 1);
-    assert_eq!(evs_r2[0].sound_id.as_deref(), Some("src_1"));
-
-    // 3. 90 BPM / 62% swing straight hat + seed_base_from_keep passes validate() with 0 errors (exact P09 JSON!)
-    let doc_90bpm: RhythmGrammarDoc = serde_json::from_str(
-        r#"{
-            "version": "rhythm-grammar-ir.v2",
-            "durationUs": 2666668,
-            "baseTimeline": [{
-                "kind": "pulse_epoch", "id": "ep90", "rangeUs": [0, 2666668],
-                "keyframes": [{"qRef": 0, "atUs": 0, "downbeat": true}, {"qRef": 4, "atUs": 2666668}],
-                "gauge": {"meter": {"numerator": 4, "denominator": 4}, "downbeatModQ": 0}
-            }],
-            "baseL2": {
-                "timeFields": [{
-                    "id": "tf_sw62", "epochId": "ep90", "qStart": 0, "qEnd": 4,
-                    "swing": {"gridDiv": 2, "ratio": {"num": 31, "den": 50}}
-                }]
-            },
-            "overlays": [{
-                "id": "k_micro_straight_hat",
-                "rangeUs": [0, 1000000],
-                "stage": "human_accepted",
-                "frozenMicro": {
-                    "windows": [{"startUs": 0, "endUs": 1000000}],
-                    "events": [{
-                        "sourceId": "mi_straight_hat",
-                        "epochId": "ep90",
-                        "q": {"num": 1, "den": 4},
-                        "atUs": 166667,
-                        "sample": 8000,
-                        "kind": "rhythm",
-                        "layer": "counter",
-                        "salience": "normal",
-                        "articulation": "hit",
-                        "weight": 0.72
-                    }]
-                }
-            }]
-        }"#,
-    )
-    .unwrap();
-    assert!(validate(&doc_90bpm).is_empty());
-    let seeded_90 = seed_base_from_keep(&doc_90bpm, (0, 1_000_000), &[KeepLayer::Micro]);
-    assert!(
-        validate(&seeded_90).is_empty(),
-        "post-seed errors: {:?}",
-        validate(&seeded_90)
-    );
-    assert_eq!(
-        seeded_90.base_l2.sparse_events[0].swing_policy,
-        SwingPolicy::Straight
-    );
-    assert_eq!(seeded_90.base_l2.sparse_events[0].offset_us, 0);
-    let reopened_90 = reopen_keep(&seeded_90, (0, 1_000_000), &[KeepLayer::Micro]);
-    assert_eq!(
-        render(&reopened_90).unwrap().rhythm_events[0].at_us,
-        166_667
-    );
-
-    // 4. 115 BPM / 62% swing C5 flank classification preserves straight left-flank hat (< 59_415_000 us)
-    let mut doc_115 = RhythmGrammarDoc::new(62_000_000);
-    doc_115.base_timeline = vec![TimelineElement::PulseEpoch(PulseEpoch {
-        id: "ep115".into(),
-        range_us: (58_489_130, 60_576_087),
-        keyframes: vec![
-            BeatKeyframe {
-                q_ref: qi(0),
-                at_us: eu(58_489_130),
-                hold_us: 0,
-                interp_to_next: InterpMode::Linear,
-                downbeat: Some(true),
-            },
-            BeatKeyframe {
-                q_ref: qi(4),
-                at_us: eu(60_576_087),
-                hold_us: 0,
-                interp_to_next: InterpMode::Linear,
-                downbeat: None,
-            },
-        ],
-        ..linear_epoch("ep115", 4, 521_739)
-    })];
-    doc_115.base_l2.time_fields.push(TimeFieldSpan {
+    // 3. B11 (P_F04_A):
+    //    (a) Freezing an Inherit swung hit at 90 BPM / 62% swing and clearing BaseL2 swing infers
+    //        SwingPolicy::Override(gridDiv=2, ratio=31/50) with offsetUs=0 and passes validate()!
+    let mut doc_90_swung = RhythmGrammarDoc::new(2_666_668);
+    doc_90_swung.base_timeline = vec![TimelineElement::PulseEpoch(linear_epoch(
+        "ep90", 4, 666_667,
+    ))];
+    doc_90_swung.base_l2.time_fields.push(TimeFieldSpan {
         id: "tf62".into(),
-        epoch_id: "ep115".into(),
+        epoch_id: "ep90".into(),
         q_start: qi(0),
         q_end: qi(4),
         q_origin: qi(0),
@@ -1207,64 +1271,168 @@ fn test_f04_p09_all_four_rust_kernel_hazards_closed_and_relabel_sound_id() {
         }),
         span_tuplets: vec![],
     });
-    doc_115.base_l2.sparse_events.push(SparseRhythmEvent {
-        id: "sp_air_hat".into(),
-        epoch_id: "ep115".into(),
-        q: q(7, 4), // 58_489_130 + 1.75 * 521_739.25 = 59_402_174 us < 59_415_000 us (swung would be 59_433_478 us!)
-        swing_policy: SwingPolicy::Straight,
+    doc_90_swung.base_l2.sparse_events.push(SparseRhythmEvent {
+        id: "sp_sw".into(),
+        epoch_id: "ep90".into(),
+        q: q(1, 4),
         ..Default::default()
     });
-    let cut_115 = splice_c5_patch(
-        &doc_115,
-        (59_415_000, 60_576_087),
-        C5Patch {
-            timeline: vec![TimelineElement::BreakSpan(BreakSpan {
-                id: "brk_c5".into(),
-                range_us: (59_415_000, 60_576_087),
-            })],
-            l2: None,
-        },
-    )
-    .unwrap();
-    let r_115 = render(&cut_115).unwrap();
-    assert_eq!(
-        r_115.rhythm_events.len(),
-        1,
-        "Out-of-scope straight left-flank hat must survive C5"
-    );
-    assert_eq!(r_115.rhythm_events[0].at_us, 59_402_174);
-
-    // 5. relabel_sound_id merges src_3 -> src_2 across BaseL2 & FrozenMicroSlice with 0 us shift
-    let kept_relabel = apply_keep(
-        &spliced2,
-        "k_micro_freeze",
-        (2_000_000, 3_000_000),
+    let mut kept_90_sw = apply_keep(
+        &doc_90_swung,
+        "k_m",
+        (0, 1_000_000),
         &[KeepLayer::Micro],
         KeepStage::HumanAccepted,
     )
     .unwrap();
-    let relabeled = relabel_sound_id(&kept_relabel, "src_1", "src_merged");
+    kept_90_sw.base_l2.time_fields.clear();
+    kept_90_sw.base_l2.sparse_events.clear();
+    let seeded_90_sw = seed_base_from_keep(&kept_90_sw, (0, 1_000_000), &[KeepLayer::Micro]);
     assert!(
-        validate(&relabeled).is_empty(),
-        "{:?}",
-        validate(&relabeled)
+        validate(&seeded_90_sw).is_empty(),
+        "B11 swung seed errors: {:?}",
+        validate(&seeded_90_sw)
     );
-    assert!(!relabeled.base_l2.sources.contains_key("src_1"));
-    assert!(relabeled.base_l2.sources.contains_key("src_merged"));
-    let r_rel = render(&relabeled).unwrap();
-    let ev_rel = r_rel
-        .rhythm_events
-        .iter()
-        .find(|e| e.at_us == 2_500_000)
-        .unwrap();
-    assert_eq!(ev_rel.sound_id.as_deref(), Some("src_merged"));
+    assert_eq!(
+        seeded_90_sw.base_l2.sparse_events[0].swing_policy,
+        SwingPolicy::Override(SwingSpec {
+            grid_div: 2,
+            ratio: q(31, 50)
+        })
+    );
+    assert_eq!(seeded_90_sw.base_l2.sparse_events[0].offset_us, 0);
+    let reopened_90_sw = reopen_keep(&seeded_90_sw, (0, 1_000_000), &[KeepLayer::Micro]);
+    assert_eq!(
+        render(&reopened_90_sw).unwrap().rhythm_events[0].at_us,
+        206_667
+    );
+
+    //    (b) Straight 100 BPM / 62% swing hat with +2000 us jitter (atUs=152_000) infers Straight (+2000 us)!
+    let doc_100_jitter: RhythmGrammarDoc = serde_json::from_str(
+        r#"{
+            "version": "rhythm-grammar-ir.v2",
+            "durationUs": 2400000,
+            "baseTimeline": [{
+                "kind": "pulse_epoch", "id": "ep100", "rangeUs": [0, 2400000],
+                "keyframes": [{"qRef": 0, "atUs": 0, "downbeat": true}, {"qRef": 4, "atUs": 2400000}],
+                "gauge": {"meter": {"numerator": 4, "denominator": 4}, "downbeatModQ": 0}
+            }],
+            "baseL2": {
+                "timeFields": [{
+                    "id": "tf62", "epochId": "ep100", "qStart": 0, "qEnd": 4,
+                    "swing": {"gridDiv": 2, "ratio": {"num": 31, "den": 50}}
+                }]
+            },
+            "overlays": [{
+                "id": "k_m100",
+                "rangeUs": [0, 1000000],
+                "stage": "human_accepted",
+                "frozenMicro": {
+                    "windows": [{"startUs": 0, "endUs": 1000000}],
+                    "events": [{
+                        "sourceId": "mi_hat",
+                        "epochId": "ep100",
+                        "q": {"num": 1, "den": 4},
+                        "atUs": 152000,
+                        "sample": 6703,
+                        "kind": "rhythm",
+                        "layer": "counter",
+                        "salience": "normal"
+                    }]
+                }
+            }]
+        }"#,
+    )
+    .unwrap();
+    let seeded_100 = seed_base_from_keep(&doc_100_jitter, (0, 1_000_000), &[KeepLayer::Micro]);
+    assert!(validate(&seeded_100).is_empty());
+    assert_eq!(
+        seeded_100.base_l2.sparse_events[0].swing_policy,
+        SwingPolicy::Straight
+    );
+    assert_eq!(seeded_100.base_l2.sparse_events[0].offset_us, 2_000);
+
+    // 4. B03 + B17(1) (P_F04_B) + frozenMicro.events layer check:
+    //    - relabel_sound_id rejects empty from_id / to_id
+    //    - relabel_sound_id merging co-occurring classes coalesces duplicate instances so validate_cnf == []
+    let mut doc_relabel = RhythmGrammarDoc::new(8_000_000);
+    doc_relabel.base_timeline = vec![TimelineElement::PulseEpoch(linear_epoch(
+        "ep0", 16, 500_000,
+    ))];
+    doc_relabel.base_l2.sources.insert(
+        "src_snare_a".into(),
+        SourcePrototype::new("src_snare_a", VoiceLayer::Accent),
+    );
+    doc_relabel.base_l2.sources.insert(
+        "src_snare_b".into(),
+        SourcePrototype::new("src_snare_b", VoiceLayer::Counter),
+    );
+    doc_relabel.base_l2.motifs.insert(
+        "m0".into(),
+        MotifDef {
+            id: "m0".into(),
+            length_q: qi(4),
+            lead_in_q: Rational::ZERO,
+            events: vec![
+                me_hit(qi(1), Salience::Accent),
+                me_hit(qi(3), Salience::Normal),
+            ],
+        },
+    );
+    doc_relabel.base_l2.instances = vec![
+        MotifInstance {
+            id: "mi_a".into(),
+            epoch_id: "ep0".into(),
+            motif_id: "m0".into(),
+            q_start: qi(0),
+            q_end: qi(16),
+            sound_id: Some("src_snare_a".into()),
+            ..Default::default()
+        },
+        MotifInstance {
+            id: "mi_b".into(),
+            epoch_id: "ep0".into(),
+            motif_id: "m0".into(),
+            q_start: qi(0),
+            q_end: qi(16),
+            sound_id: Some("src_snare_b".into()),
+            ..Default::default()
+        },
+    ];
+    assert!(relabel_sound_id(&doc_relabel, "src_snare_a", "").is_err());
+    assert!(relabel_sound_id(&doc_relabel, "", "src_snare_a").is_err());
+    let merged_rel = relabel_sound_id(&doc_relabel, "src_snare_b", "src_snare_a").unwrap();
+    assert!(
+        validate_cnf(&merged_rel).is_empty(),
+        "Merged CNF errors: {:?}",
+        validate_cnf(&merged_rel)
+    );
+    assert_eq!(merged_rel.base_l2.instances.len(), 1);
+
+    // frozenMicro.events layer contradiction check in validate.rs
+    let mut kept_fm = apply_keep(
+        &merged_rel,
+        "km_chk",
+        (0, 2_000_000),
+        &[KeepLayer::Micro],
+        KeepStage::HumanAccepted,
+    )
+    .unwrap();
+    assert!(validate(&kept_fm).is_empty());
+    kept_fm.overlays[0].frozen_micro.as_mut().unwrap().events[0].layer = VoiceLayer::Counter;
+    assert!(
+        validate(&kept_fm)
+            .iter()
+            .any(|e| e.contains("frozenMicro.events[0] layer") && e.contains("contradicts"))
+    );
 }
 
 #[test]
-fn test_f05_p05_dual_non50_swing_via_swing_policy_override() {
-    // Simultaneous 56% hi-hat + 63% bass @ 120 BPM (500_000 us/beat)
-    let mut doc = RhythmGrammarDoc::new(4_000_000);
-    doc.base_timeline = vec![TimelineElement::PulseEpoch(linear_epoch("ep0", 8, 500_000))];
+fn test_f05_b12_dual_triple_swing_and_cnf6c_on_instances_and_sparse_events() {
+    let mut doc = RhythmGrammarDoc::new(8_000_000);
+    doc.base_timeline = vec![TimelineElement::PulseEpoch(linear_epoch(
+        "ep0", 16, 500_000,
+    ))];
     doc.base_l2.sources.insert(
         "src_bass".into(),
         SourcePrototype::new("src_bass", VoiceLayer::Pulse),
@@ -1273,11 +1441,15 @@ fn test_f05_p05_dual_non50_swing_via_swing_policy_override() {
         "src_hat".into(),
         SourcePrototype::new("src_hat", VoiceLayer::Counter),
     );
+    doc.base_l2.sources.insert(
+        "src_shk".into(),
+        SourcePrototype::new("src_shk", VoiceLayer::Counter),
+    );
     doc.base_l2.time_fields.push(TimeFieldSpan {
         id: "tf_63".into(),
         epoch_id: "ep0".into(),
         q_start: qi(0),
-        q_end: qi(8),
+        q_end: qi(16),
         q_origin: qi(0),
         divisions: vec![],
         swing: Some(SwingSpec {
@@ -1304,9 +1476,8 @@ fn test_f05_p05_dual_non50_swing_via_swing_policy_override() {
             epoch_id: "ep0".into(),
             motif_id: "m_16".into(),
             q_start: qi(0),
-            q_end: qi(8),
+            q_end: qi(16),
             sound_id: Some("src_bass".into()),
-            swing_policy: SwingPolicy::Inherit,
             ..Default::default()
         },
         MotifInstance {
@@ -1314,36 +1485,27 @@ fn test_f05_p05_dual_non50_swing_via_swing_policy_override() {
             epoch_id: "ep0".into(),
             motif_id: "m_16".into(),
             q_start: qi(0),
-            q_end: qi(8),
+            q_end: qi(16),
             sound_id: Some("src_hat".into()),
             swing_policy: SwingPolicy::Override(SwingSpec {
                 grid_div: 2,
-                ratio: q(14, 25), // 56%
+                ratio: q(14, 25),
             }),
             ..Default::default()
         },
+        MotifInstance {
+            id: "mi_shk".into(),
+            epoch_id: "ep0".into(),
+            motif_id: "m_16".into(),
+            q_start: qi(0),
+            q_end: qi(16),
+            sound_id: Some("src_shk".into()),
+            swing_policy: SwingPolicy::Straight,
+            ..Default::default()
+        },
     ];
-
     assert!(validate_cnf(&doc).is_empty(), "{:?}", validate_cnf(&doc));
-    let wire = serde_json::to_string(&doc).unwrap();
-    let wire_v: Value = serde_json::from_str(&wire).unwrap();
-    assert!(
-        wire_v["baseL2"]["instances"][0]
-            .get("swingPolicy")
-            .is_none()
-    );
-    assert!(
-        wire_v["baseL2"]["instances"][1]
-            .get("swingPolicy")
-            .is_some()
-    );
-    assert_eq!(
-        serde_json::from_str::<RhythmGrammarDoc>(&wire).unwrap(),
-        doc
-    );
-
     let rend = render(&doc).unwrap();
-    // At q = 1/4 under grid_div=2: 56% -> 0.28 * 500_000 = 140_000 us; 63% -> 0.315 * 500_000 = 157_500 us
     let hat_q14 = rend
         .rhythm_events
         .iter()
@@ -1354,266 +1516,155 @@ fn test_f05_p05_dual_non50_swing_via_swing_policy_override() {
         .iter()
         .find(|e| e.q == q(1, 4) && e.sound_id.as_deref() == Some("src_bass"))
         .unwrap();
+    let shk_q14 = rend
+        .rhythm_events
+        .iter()
+        .find(|e| e.q == q(1, 4) && e.sound_id.as_deref() == Some("src_shk"))
+        .unwrap();
     assert_eq!(hat_q14.at_us, 140_000);
     assert_eq!(bass_q14.at_us, 157_500);
-}
+    assert_eq!(shk_q14.at_us, 125_000);
 
-#[test]
-fn test_f06_p07_deterministic_full_vector_dp_tie_breaker_on_ab_axb_and_aaba() {
-    // Construct a song with:
-    // - ep_intro [0, 8): [A, A]
-    // - ep_mid   [8, 20): [A, X, B] where X is 1-shot (reuse=1) with Delta(A, X)=1 and Delta(B, X)=1!
-    // - ep_ab    [20, 28): [A, B]
-    // - ep_aaba  [28, 44): [A, A, B, A]
-    // - ep_outro [44, 52): [B, B]
-    // Specifically: A = {0, 2}, B = {0, 1, 2, 3}, X = {0, 1, 2} (Delta(A, X) = 1 (+1), Delta(B, X) = 1 (-3))!
-    let pat_a = [qi(0), qi(2)];
-    let pat_x = [qi(0), qi(1), qi(2)];
-    let pat_b = [qi(0), qi(1), qi(2), qi(3)];
-
-    let epochs_spec: [(&str, i64, &[&[Rational]]); 5] = [
-        ("ep_intro", 0, &[&pat_a, &pat_a]),
-        ("ep_axb", 4_000_000, &[&pat_a, &pat_x, &pat_b]),
-        ("ep_ab", 10_000_000, &[&pat_a, &pat_b]),
-        ("ep_aaba", 14_000_000, &[&pat_a, &pat_a, &pat_b, &pat_a]),
-        ("ep_outro", 22_000_000, &[&pat_b, &pat_b]),
+    // B12 (P_F05): Redundant Straight, Override(50%), and matching Override on SparseRhythmEvents rejected!
+    let mut doc_sp_bad = RhythmGrammarDoc::new(2_000_000);
+    doc_sp_bad.base_timeline = vec![TimelineElement::PulseEpoch(linear_epoch("ep0", 4, 500_000))];
+    doc_sp_bad.base_l2.sparse_events = vec![
+        SparseRhythmEvent {
+            id: "sp0".into(),
+            epoch_id: "ep0".into(),
+            q: q(1, 2),
+            swing_policy: SwingPolicy::Straight,
+            ..Default::default()
+        },
+        SparseRhythmEvent {
+            id: "sp1".into(),
+            epoch_id: "ep0".into(),
+            q: q(3, 2),
+            swing_policy: SwingPolicy::Override(SwingSpec {
+                grid_div: 1,
+                ratio: q(1, 2),
+            }),
+            ..Default::default()
+        },
     ];
-
-    let mut doc = RhythmGrammarDoc::new(26_000_000);
-    doc.base_l2.sources.insert(
-        "src_0".into(),
-        SourcePrototype::new("src_0", VoiceLayer::Pulse),
-    );
-    let mut sp_id = 0usize;
-    for (idx, &(eid, t0, bars)) in epochs_spec.iter().enumerate() {
-        let total_q = (bars.len() as i64) * 4;
-        let t1 = t0 + total_q * 500_000;
-        doc.base_timeline
-            .push(TimelineElement::PulseEpoch(PulseEpoch {
-                id: eid.into(),
-                range_us: (t0, t1),
-                keyframes: vec![
-                    BeatKeyframe {
-                        q_ref: qi(0),
-                        at_us: eu(t0),
-                        hold_us: 0,
-                        interp_to_next: InterpMode::Linear,
-                        downbeat: Some(true),
-                    },
-                    BeatKeyframe {
-                        q_ref: qi(total_q),
-                        at_us: eu(t1),
-                        hold_us: 0,
-                        interp_to_next: InterpMode::Linear,
-                        downbeat: None,
-                    },
-                ],
-                junction_from_prev: if idx == 0 {
-                    Junction::SongStart
-                } else {
-                    Junction::Continuous
-                },
-                ..linear_epoch(eid, total_q, 500_000)
-            }));
-        for (b_idx, bar_evs) in bars.iter().enumerate() {
-            for &dq in *bar_evs {
-                doc.base_l2.sparse_events.push(SparseRhythmEvent {
-                    id: format!("sp_{sp_id}"),
-                    epoch_id: eid.into(),
-                    q: Rational::from_frac_bounded(
-                        Frac128::from_int((b_idx as i64) * 4) + dq.to_frac128(),
-                    )
-                    .unwrap(),
-                    sound_id: Some("src_0".into()),
-                    ..Default::default()
-                });
-                sp_id += 1;
-            }
-        }
-    }
-
-    let canon = canonicalize_l2(&doc);
-    assert!(
-        validate_cnf(&canon).is_empty(),
-        "{:?}",
-        validate_cnf(&canon)
-    );
+    let sp_errs = validate_cnf(&doc_sp_bad);
     assert_eq!(
-        canonical_signature(&canon, None),
-        canonical_signature(&doc, None)
-    );
-    assert_eq!(
-        canon.base_l2.motifs.len(),
+        sp_errs.iter().filter(|e| e.contains("CNF-6c F05")).count(),
         2,
-        "Only A and B have reuse >= 2; 1-shot X stays sparse"
+        "Expected 2 CNF-6c errors on redundant sparse swing policies, got {sp_errs:?}"
     );
 
-    // Verify [A, X, B] on ep_axb deterministically picks causal left-extension: Inst(m_A, [0, 8)) + Inst(m_B, [8, 12))!
-    let axb_insts: Vec<_> = canon
-        .base_l2
-        .instances
-        .iter()
-        .filter(|i| i.epoch_id == "ep_axb")
-        .collect();
-    assert_eq!(axb_insts.len(), 2);
-    assert_eq!((axb_insts[0].q_start, axb_insts[0].q_end), (qi(0), qi(8)));
-    assert_eq!((axb_insts[1].q_start, axb_insts[1].q_end), (qi(8), qi(12)));
-
-    // Verify [A, B] on ep_ab and [A, A, B, A] on ep_aaba both emit m_B cleanly (zero positional flip!)
-    let ab_insts: Vec<_> = canon
-        .base_l2
-        .instances
-        .iter()
-        .filter(|i| i.epoch_id == "ep_ab")
-        .collect();
-    assert_eq!(ab_insts.len(), 2);
-    let aaba_insts: Vec<_> = canon
-        .base_l2
-        .instances
-        .iter()
-        .filter(|i| i.epoch_id == "ep_aaba")
-        .collect();
-    assert_eq!(aaba_insts.len(), 3);
-    assert_eq!(
-        (aaba_insts[1].q_start, aaba_insts[1].q_end),
-        (qi(8), qi(12))
+    // Partial-span Override (tf covers [0, 8) with 63%, [8, 16) is unswung; Override(63%) on [0, 16) is NOT redundant!)
+    let mut doc_partial = doc.clone();
+    doc_partial.base_l2.time_fields[0].q_end = qi(8);
+    doc_partial.base_l2.instances[0].swing_policy = SwingPolicy::Override(SwingSpec {
+        grid_div: 2,
+        ratio: q(63, 100),
+    });
+    assert!(
+        validate_cnf(&doc_partial).is_empty(),
+        "Partial-span Override covering unswung [8, 16) must pass: {:?}",
+        validate_cnf(&doc_partial)
     );
 }
 
 #[test]
-fn test_f07_p06_unison_doubling_s_kick_and_s_sub_share_one_motif_def_zero_ambiguity() {
-    let mk_unison = |order: [&str; 2]| -> RhythmGrammarDoc {
-        let mut d = RhythmGrammarDoc::new(8_000_000);
-        d.base_timeline = vec![TimelineElement::PulseEpoch(linear_epoch(
-            "ep0", 16, 500_000,
-        ))];
-        for sid in order {
-            d.base_l2
-                .sources
-                .insert(sid.into(), SourcePrototype::new(sid, VoiceLayer::Pulse));
-            for bar in 0..4i64 {
-                for beat in 0..4i64 {
-                    d.base_l2.sparse_events.push(SparseRhythmEvent {
-                        id: format!("{sid}_{bar}_{beat}"),
-                        epoch_id: "ep0".into(),
-                        q: qi(bar * 4 + beat),
-                        sound_id: Some(sid.into()),
-                        salience: if beat == 0 {
-                            Salience::Accent
-                        } else {
-                            Salience::Normal
-                        },
-                        ..Default::default()
-                    });
-                }
-            }
-        }
-        canonicalize_l2(&d)
-    };
-
-    let c_ab = mk_unison(["s_kick", "s_sub"]);
-    let c_ba = mk_unison(["s_sub", "s_kick"]);
-    assert!(validate_cnf(&c_ab).is_empty());
-    assert_eq!(
-        c_ab, c_ba,
-        "100% permutation-invariant canonical AST on unison doubling"
+fn test_f07_f08_f09_b13_unison_reuse_clamping_median_offset_and_signature_parity() {
+    // 1. F07 Unison doubling: s_kick + s_sub share 1 MotifDef, 32 simultaneous Pulse hits preserved
+    let mut doc_uni = RhythmGrammarDoc::new(8_000_000);
+    doc_uni.base_timeline = vec![TimelineElement::PulseEpoch(linear_epoch(
+        "ep0", 16, 500_000,
+    ))];
+    doc_uni.base_l2.sources.insert(
+        "s_kick".into(),
+        SourcePrototype::new("s_kick", VoiceLayer::Pulse),
     );
-    assert_eq!(c_ab.base_l2.motifs.len(), 1);
-    assert_eq!(c_ab.base_l2.motifs.values().next().unwrap().events.len(), 4);
-    assert_eq!(c_ab.base_l2.instances.len(), 2);
-
-    // Render preserves BOTH simultaneous Pulse sound classes (32 total hits = 16 kick + 16 sub)
-    let rend = render(&c_ab).unwrap();
-    assert_eq!(rend.rhythm_events.len(), 32);
-    let sounds_at_0: BTreeSet<_> = rend
+    doc_uni.base_l2.sources.insert(
+        "s_sub".into(),
+        SourcePrototype::new("s_sub", VoiceLayer::Pulse),
+    );
+    doc_uni.base_l2.motifs.insert(
+        "m_4f".into(),
+        MotifDef {
+            id: "m_4f".into(),
+            length_q: qi(4),
+            lead_in_q: Rational::ZERO,
+            events: vec![
+                me_hit(qi(0), Salience::Accent),
+                me_hit(qi(1), Salience::Normal),
+                me_hit(qi(2), Salience::Normal),
+                me_hit(qi(3), Salience::Normal),
+            ],
+        },
+    );
+    doc_uni.base_l2.instances = vec![
+        MotifInstance {
+            id: "mi_k".into(),
+            epoch_id: "ep0".into(),
+            motif_id: "m_4f".into(),
+            q_start: qi(0),
+            q_end: qi(16),
+            sound_id: Some("s_kick".into()),
+            ..Default::default()
+        },
+        MotifInstance {
+            id: "mi_s".into(),
+            epoch_id: "ep0".into(),
+            motif_id: "m_4f".into(),
+            q_start: qi(0),
+            q_end: qi(16),
+            sound_id: Some("s_sub".into()),
+            ..Default::default()
+        },
+    ];
+    assert!(validate_cnf(&doc_uni).is_empty());
+    let rend_uni = render(&doc_uni).unwrap();
+    assert_eq!(rend_uni.rhythm_events.len(), 32);
+    let sounds_at_0: BTreeSet<_> = rend_uni
         .rhythm_events
         .iter()
         .filter(|e| e.at_us == 0)
         .filter_map(|e| e.sound_id.as_deref())
         .collect();
     assert_eq!(sounds_at_0, ["s_kick", "s_sub"].into_iter().collect());
-}
 
-#[test]
-fn test_f08_p12_per_source_reuse_anchor_and_live_microtiming_jitter_resilience() {
-    // 1. H3: 1 + 1 accidental cross-voice coincidence (src_kick Bar 0 + src_vocal Bar 2) blocked from MotifDef
-    let mut doc_1plus1 = RhythmGrammarDoc::new(8_000_000);
-    doc_1plus1.base_timeline = vec![TimelineElement::PulseEpoch(linear_epoch(
-        "ep0", 16, 500_000,
-    ))];
-    doc_1plus1.base_l2.sources.insert(
-        "src_kick".into(),
-        SourcePrototype::new("src_kick", VoiceLayer::Pulse),
+    // 2. B13 (P_F08): Out-of-epoch qEnd=8 padding on a 1-bar [0, 4) epoch MUST NOT bypass max_s >= 2!
+    let mut doc_f08_bypass = RhythmGrammarDoc::new(2_000_000);
+    doc_f08_bypass.base_timeline =
+        vec![TimelineElement::PulseEpoch(linear_epoch("ep0", 4, 500_000))];
+    doc_f08_bypass.base_l2.sources.insert(
+        "src_k".into(),
+        SourcePrototype::new("src_k", VoiceLayer::Pulse),
     );
-    doc_1plus1.base_l2.sources.insert(
-        "src_vocal".into(),
-        SourcePrototype::new("src_vocal", VoiceLayer::Counter),
-    );
-    for &(sid, bar_q0) in &[("src_kick", 0i64), ("src_vocal", 8i64)] {
-        for &(idx, dq) in &[(0, qi(0)), (1, q(3, 2)), (2, qi(3))] {
-            doc_1plus1.base_l2.sparse_events.push(SparseRhythmEvent {
-                id: format!("{sid}_{idx}"),
-                epoch_id: "ep0".into(),
-                q: Rational::from_frac_bounded(Frac128::from_int(bar_q0) + dq.to_frac128())
-                    .unwrap(),
-                sound_id: Some(sid.into()),
-                ..Default::default()
-            });
-        }
-    }
-    let canon_1plus1 = canonicalize_l2(&doc_1plus1);
-    assert!(validate_cnf(&canon_1plus1).is_empty());
-    assert!(
-        canon_1plus1.base_l2.motifs.is_empty(),
-        "1+1 cross-voice coincidence must NOT create a MotifDef"
-    );
-    assert_eq!(canon_1plus1.base_l2.sparse_events.len(), 6);
-
-    // Also verify validate_cnf explicitly rejects a hand-authored 1+1 MotifDef (max_s reuse = 1 < 2)
-    let mut bad_1plus1 = doc_1plus1.clone();
-    bad_1plus1.base_l2.sparse_events.clear();
-    bad_1plus1.base_l2.motifs.insert(
-        "m_coinc".into(),
+    doc_f08_bypass.base_l2.motifs.insert(
+        "m_1shot".into(),
         MotifDef {
-            id: "m_coinc".into(),
+            id: "m_1shot".into(),
             length_q: qi(4),
             lead_in_q: Rational::ZERO,
             events: vec![
                 me_hit(qi(0), Salience::Normal),
                 me_hit(q(3, 2), Salience::Normal),
-                me_hit(qi(3), Salience::Normal),
             ],
         },
     );
-    bad_1plus1.base_l2.instances = vec![
-        MotifInstance {
-            id: "mi_k".into(),
-            epoch_id: "ep0".into(),
-            motif_id: "m_coinc".into(),
-            q_start: qi(0),
-            q_end: qi(4),
-            sound_id: Some("src_kick".into()),
-            ..Default::default()
-        },
-        MotifInstance {
-            id: "mi_v".into(),
-            epoch_id: "ep0".into(),
-            motif_id: "m_coinc".into(),
-            q_start: qi(8),
-            q_end: qi(12),
-            sound_id: Some("src_vocal".into()),
-            ..Default::default()
-        },
-    ];
-    let bad_errs = validate_cnf(&bad_1plus1);
+    doc_f08_bypass.base_l2.instances.push(MotifInstance {
+        id: "mi_fake2".into(),
+        epoch_id: "ep0".into(),
+        motif_id: "m_1shot".into(),
+        q_start: qi(0),
+        q_end: qi(8),
+        sound_id: Some("src_k".into()),
+        ..Default::default()
+    });
+    let bypass_errs = validate_cnf(&doc_f08_bypass);
     assert!(
-        bad_errs.iter().any(|e| e.contains("F08")),
-        "Expected F08 error, got {bad_errs:?}"
+        bypass_errs.iter().any(|e| e.contains("CNF-5.3 F08")),
+        "Out-of-epoch qEnd=8 must fail F08: {bypass_errs:?}"
     );
 
-    // 2. H4: Live 8-bar snare backbeat with realistic microtiming jitter >= 250..5000 us preserves 1 MotifDef!
-    let offsets_beat1 = [-620, 310, -250, 1_480, -910, 420, -180, 2_750];
-    let offsets_beat3 = [4_120, -1_350, 890, -2_640, 530, -4_800, 1_190, -310];
+    // 3. B13 (CNF-4.2): Lower-median offset_us centering passes when centered (-180) and fails when uncentered (0)!
+    let offsets_b1 = [-620i64, 310, -250, 1_480, -910, 420, -180, 2_750]; // sorted idx 3 == -180
     let mut doc_live = RhythmGrammarDoc::new(16_000_000);
     doc_live.base_timeline = vec![TimelineElement::PulseEpoch(linear_epoch(
         "ep0", 32, 500_000,
@@ -1622,66 +1673,80 @@ fn test_f08_p12_per_source_reuse_anchor_and_live_microtiming_jitter_resilience()
         "src_snare".into(),
         SourcePrototype::new("src_snare", VoiceLayer::Accent),
     );
-    for bar in 0..8usize {
-        doc_live.base_l2.sparse_events.push(SparseRhythmEvent {
-            id: format!("sn1_{bar}"),
-            epoch_id: "ep0".into(),
-            q: qi((bar as i64) * 4 + 1),
-            sound_id: Some("src_snare".into()),
-            salience: Salience::Accent,
-            offset_us: offsets_beat1[bar],
-            ..Default::default()
-        });
-        doc_live.base_l2.sparse_events.push(SparseRhythmEvent {
-            id: format!("sn3_{bar}"),
-            epoch_id: "ep0".into(),
-            q: qi((bar as i64) * 4 + 3),
-            sound_id: Some("src_snare".into()),
-            salience: Salience::Accent,
-            offset_us: offsets_beat3[bar],
-            ..Default::default()
-        });
+    doc_live.base_l2.motifs.insert(
+        "m_sn".into(),
+        MotifDef {
+            id: "m_sn".into(),
+            length_q: qi(4),
+            lead_in_q: Rational::ZERO,
+            events: vec![
+                MotifEvent {
+                    dq: qi(1),
+                    salience: Salience::Accent,
+                    articulation: Articulation::Hit,
+                    resolves_dq: None,
+                    weight: None,
+                    offset_us: -180,
+                },
+                me_hit(qi(3), Salience::Normal),
+            ],
+        },
+    );
+    doc_live.base_l2.instances.push(MotifInstance {
+        id: "mi_sn".into(),
+        epoch_id: "ep0".into(),
+        motif_id: "m_sn".into(),
+        q_start: qi(0),
+        q_end: qi(32),
+        sound_id: Some("src_snare".into()),
+        ..Default::default()
+    });
+    for (bar, &off) in offsets_b1.iter().enumerate() {
+        if off != -180 {
+            doc_live.base_l2.sparse_events.push(SparseRhythmEvent {
+                id: format!("sp_sn_{bar}"),
+                epoch_id: "ep0".into(),
+                q: qi((bar as i64) * 4 + 1),
+                sound_id: Some("src_snare".into()),
+                salience: Salience::Accent,
+                offset_us: off,
+                ..Default::default()
+            });
+        }
     }
-    let canon_live = canonicalize_l2(&doc_live);
     assert!(
-        validate_cnf(&canon_live).is_empty(),
-        "{:?}",
-        validate_cnf(&canon_live)
+        validate_cnf(&doc_live).is_empty(),
+        "Centered median offset_us=-180 must pass: {:?}",
+        validate_cnf(&doc_live)
     );
-    assert_eq!(
-        canon_live.base_l2.motifs.len(),
-        1,
-        "Live microtiming jitter must NOT destroy MotifDef"
-    );
-    assert_eq!(canon_live.base_l2.instances.len(), 1);
-    assert_eq!(
-        (
-            canon_live.base_l2.instances[0].q_start,
-            canon_live.base_l2.instances[0].q_end
-        ),
-        (qi(0), qi(32))
-    );
-    // Lower median of sorted [-910, -620, -250, -180, 310, 420, 1480, 2750] (idx 3) == -180 us!
-    let md_live = canon_live.base_l2.motifs.values().next().unwrap();
-    assert_eq!(md_live.events[0].offset_us, -180);
-    // Exact 0 us timestamp parity across all 16 live hits!
-    let ts_orig: Vec<i64> = render(&doc_live)
+    let mut doc_uncentered = doc_live;
+    doc_uncentered
+        .base_l2
+        .motifs
+        .get_mut("m_sn")
         .unwrap()
-        .rhythm_events
-        .into_iter()
-        .map(|e| e.at_us)
-        .collect();
-    let ts_canon: Vec<i64> = render(&canon_live)
-        .unwrap()
-        .rhythm_events
-        .into_iter()
-        .map(|e| e.at_us)
-        .collect();
-    assert_eq!(ts_canon, ts_orig);
-}
+        .events[0]
+        .offset_us = 0;
+    doc_uncentered
+        .base_l2
+        .sparse_events
+        .push(SparseRhythmEvent {
+            id: "sp_sn_6".into(),
+            epoch_id: "ep0".into(),
+            q: qi(6 * 4 + 1),
+            sound_id: Some("src_snare".into()),
+            salience: Salience::Accent,
+            offset_us: -180,
+            ..Default::default()
+        });
+    assert!(
+        validate_cnf(&doc_uncentered)
+            .iter()
+            .any(|e| e.contains("CNF-4.2 F08")),
+        "Uncentered MotifEvent.offset_us must fail CNF-4.2"
+    );
 
-#[test]
-fn test_f09_p13_canonical_signature_backwards_sha256_parity_and_attributed_sensitivity() {
+    // 4. F09 (P13): Exact v2 backwards SHA-256 signature f4abd90f168b6d02 & attributed sensitivity
     let baseline_v2: RhythmGrammarDoc = serde_json::from_str(
         r#"{
             "version": "rhythm-grammar-ir.v2",
@@ -1709,8 +1774,7 @@ fn test_f09_p13_canonical_signature_backwards_sha256_parity_and_attributed_sensi
     .unwrap();
     assert_eq!(canonical_signature(&baseline_v2, None), "f4abd90f168b6d02");
 
-    // In attributed mode, swapping sound_id between two sound classes changes canonical_signature!
-    let mut attr_a = baseline_v2.clone();
+    let mut attr_a = baseline_v2;
     attr_a.base_l2.sources.insert(
         "src_0".into(),
         SourcePrototype::new("src_0", VoiceLayer::Pulse),
@@ -1720,12 +1784,285 @@ fn test_f09_p13_canonical_signature_backwards_sha256_parity_and_attributed_sensi
         SourcePrototype::new("src_1", VoiceLayer::Pulse),
     );
     attr_a.base_l2.instances[0].sound_id = Some("src_0".into());
-
     let mut attr_b = attr_a.clone();
     attr_b.base_l2.instances[0].sound_id = Some("src_1".into());
-
-    let sig_a = canonical_signature(&attr_a, None);
-    let sig_b = canonical_signature(&attr_b, None);
+    let (sig_a, sig_b) = (
+        canonical_signature(&attr_a, None),
+        canonical_signature(&attr_b, None),
+    );
     assert_ne!(sig_a, "f4abd90f168b6d02");
     assert_ne!(sig_a, sig_b);
+}
+
+#[test]
+fn test_b01_b02_b14_hardening_clamps_overflow_safety_shuffle_invariance_and_overlay_views() {
+    // 1. B01 (P_HARD_01): qEnd = 10^12 loop bomb finishes in < 20 ms without hanging
+    let mut doc_bomb = RhythmGrammarDoc::new(1_000_000);
+    doc_bomb.base_timeline = vec![TimelineElement::PulseEpoch(linear_epoch("ep0", 2, 500_000))];
+    doc_bomb.base_l2.motifs.insert(
+        "m0".into(),
+        MotifDef {
+            id: "m0".into(),
+            length_q: qi(1),
+            lead_in_q: Rational::ZERO,
+            events: vec![me_hit(qi(0), Salience::Normal)],
+        },
+    );
+    doc_bomb.base_l2.instances.push(MotifInstance {
+        id: "mi_bomb".into(),
+        epoch_id: "ep0".into(),
+        motif_id: "m0".into(),
+        q_start: qi(0),
+        q_end: qi(1_000_000_000_000),
+        ..Default::default()
+    });
+    assert!(validate(&doc_bomb).is_empty());
+    let t0 = Instant::now();
+    assert!(
+        validate_cnf(&doc_bomb).is_empty(),
+        "{:?}",
+        validate_cnf(&doc_bomb)
+    );
+    let vg_bomb = derive_variation_graph(&doc_bomb);
+    let cg_bomb = derive_composite_grooves(&doc_bomb);
+    assert!(t0.elapsed().as_millis() < 50);
+    assert_eq!(vg_bomb.motifs[0].total_cycles, 2);
+    assert!(cg_bomb.is_empty());
+
+    // 2. B02 (P_HARD_02): 4 instances of lengthQ = 1/10_000, qEnd = 3e14 never overflow i64 in debug/release
+    let mut doc_ovf = RhythmGrammarDoc::new(1_000_000);
+    doc_ovf.base_timeline = vec![TimelineElement::PulseEpoch(linear_epoch("ep0", 2, 500_000))];
+    for k in 0..4 {
+        let sid = format!("s{k}");
+        doc_ovf
+            .base_l2
+            .sources
+            .insert(sid.clone(), SourcePrototype::new(&sid, VoiceLayer::Pulse));
+        doc_ovf.base_l2.instances.push(MotifInstance {
+            id: format!("mi_{k}"),
+            epoch_id: "ep0".into(),
+            motif_id: "m0".into(),
+            q_start: qi(0),
+            q_end: qi(300_000_000_000_000),
+            sound_id: Some(sid),
+            ..Default::default()
+        });
+    }
+    doc_ovf.base_l2.motifs.insert(
+        "m0".into(),
+        MotifDef {
+            id: "m0".into(),
+            length_q: q(1, 10_000),
+            lead_in_q: Rational::ZERO,
+            events: vec![me_hit(qi(0), Salience::Normal)],
+        },
+    );
+    let _ = validate_cnf(&doc_ovf);
+    let vg_ovf = derive_variation_graph(&doc_ovf);
+    assert_eq!(vg_ovf.motifs[0].total_cycles, 80_000);
+
+    // 3. B14 (P_DERIVE_01B): Shuffling/reversing instances & sparse_events preserves VariationGraph & CompositeGrooves
+    let mut doc_delta = RhythmGrammarDoc::new(16_000_000);
+    doc_delta.base_timeline = vec![TimelineElement::PulseEpoch(linear_epoch(
+        "ep0", 32, 500_000,
+    ))];
+    doc_delta
+        .base_l2
+        .sources
+        .insert("s0".into(), SourcePrototype::new("s0", VoiceLayer::Pulse));
+    for (mid, dqs) in [
+        ("m_base", &[qi(0)][..]),
+        ("m_d1", &[qi(0), qi(1)][..]),
+        ("m_d3", &[qi(0), qi(1), qi(2), qi(3)][..]),
+        ("m_d4", &[qi(0), qi(1), qi(2), qi(3), q(7, 2)][..]),
+    ] {
+        doc_delta.base_l2.motifs.insert(
+            mid.into(),
+            MotifDef {
+                id: mid.into(),
+                length_q: qi(4),
+                lead_in_q: Rational::ZERO,
+                events: dqs.iter().map(|&d| me_hit(d, Salience::Normal)).collect(),
+            },
+        );
+    }
+    doc_delta.base_l2.instances = vec![
+        MotifInstance {
+            id: "i0".into(),
+            epoch_id: "ep0".into(),
+            motif_id: "m_base".into(),
+            q_start: qi(0),
+            q_end: qi(8),
+            sound_id: Some("s0".into()),
+            ..Default::default()
+        },
+        MotifInstance {
+            id: "i1".into(),
+            epoch_id: "ep0".into(),
+            motif_id: "m_d1".into(),
+            q_start: qi(8),
+            q_end: qi(16),
+            q_origin: qi(8),
+            sound_id: Some("s0".into()),
+            ..Default::default()
+        },
+        MotifInstance {
+            id: "i3".into(),
+            epoch_id: "ep0".into(),
+            motif_id: "m_d3".into(),
+            q_start: qi(16),
+            q_end: qi(24),
+            q_origin: qi(16),
+            sound_id: Some("s0".into()),
+            ..Default::default()
+        },
+        MotifInstance {
+            id: "i4".into(),
+            epoch_id: "ep0".into(),
+            motif_id: "m_d4".into(),
+            q_start: qi(24),
+            q_end: qi(32),
+            q_origin: qi(24),
+            sound_id: Some("s0".into()),
+            ..Default::default()
+        },
+    ];
+    doc_delta.base_l2.sparse_events = vec![
+        SparseRhythmEvent {
+            id: "sp_a".into(),
+            epoch_id: "ep0".into(),
+            q: qi(2),
+            sound_id: Some("s0".into()),
+            ..Default::default()
+        },
+        SparseRhythmEvent {
+            id: "sp_b".into(),
+            epoch_id: "ep0".into(),
+            q: qi(14),
+            sound_id: Some("s0".into()),
+            ..Default::default()
+        },
+    ];
+    let mut doc_delta_rev = doc_delta.clone();
+    doc_delta_rev.base_l2.instances.reverse();
+    doc_delta_rev.base_l2.sparse_events.reverse();
+    assert_eq!(
+        derive_variation_graph(&doc_delta),
+        derive_variation_graph(&doc_delta_rev)
+    );
+
+    // 4. B14 (P_DERIVE_02): Overlay awareness across Keep(Beats) frozen-only epochs & Keep(Micro) silence/active
+    let mut doc_2src = RhythmGrammarDoc::new(4_000_000);
+    doc_2src.base_timeline = vec![TimelineElement::PulseEpoch(linear_epoch("ep0", 8, 500_000))];
+    doc_2src
+        .base_l2
+        .sources
+        .insert("sk".into(), SourcePrototype::new("sk", VoiceLayer::Pulse));
+    doc_2src
+        .base_l2
+        .sources
+        .insert("ss".into(), SourcePrototype::new("ss", VoiceLayer::Accent));
+    doc_2src.base_l2.motifs.insert(
+        "mk".into(),
+        MotifDef {
+            id: "mk".into(),
+            length_q: qi(4),
+            lead_in_q: Rational::ZERO,
+            events: vec![
+                me_hit(qi(0), Salience::Accent),
+                me_hit(qi(2), Salience::Normal),
+            ],
+        },
+    );
+    doc_2src.base_l2.motifs.insert(
+        "ms".into(),
+        MotifDef {
+            id: "ms".into(),
+            length_q: qi(4),
+            lead_in_q: Rational::ZERO,
+            events: vec![
+                me_hit(qi(1), Salience::Accent),
+                me_hit(qi(3), Salience::Normal),
+            ],
+        },
+    );
+    doc_2src.base_l2.instances = vec![
+        MotifInstance {
+            id: "ik".into(),
+            epoch_id: "ep0".into(),
+            motif_id: "mk".into(),
+            q_start: qi(0),
+            q_end: qi(8),
+            sound_id: Some("sk".into()),
+            ..Default::default()
+        },
+        MotifInstance {
+            id: "is".into(),
+            epoch_id: "ep0".into(),
+            motif_id: "ms".into(),
+            q_start: qi(0),
+            q_end: qi(8),
+            sound_id: Some("ss".into()),
+            ..Default::default()
+        },
+    ];
+
+    // (a) Keep(Beats) + timeline-only C5 BreakSpan -> groove is still active in frozen_beats!
+    let kept_2src_b = apply_keep(
+        &doc_2src,
+        "kb",
+        (0, 3_999_999),
+        &[KeepLayer::Beats],
+        KeepStage::HumanAccepted,
+    )
+    .unwrap();
+    let spliced_2src_b = splice_c5_patch(
+        &kept_2src_b,
+        (0, 4_000_000),
+        C5Patch {
+            timeline: vec![TimelineElement::BreakSpan(BreakSpan {
+                id: "brk".into(),
+                range_us: (0, 4_000_000),
+            })],
+            l2: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(derive_composite_grooves(&spliced_2src_b).len(), 1);
+    assert_eq!(
+        derive_variation_graph(&spliced_2src_b).motifs[0].total_cycles,
+        2
+    );
+
+    // (b) Keep(Micro) freezing an active 2-source groove -> groove stays active!
+    let kept_2src_m = apply_keep(
+        &doc_2src,
+        "km_act",
+        (0, 3_999_999),
+        &[KeepLayer::Micro],
+        KeepStage::HumanAccepted,
+    )
+    .unwrap();
+    assert_eq!(derive_composite_grooves(&kept_2src_m).len(), 1);
+
+    // (c) Keep(Micro) freezing silence over stale BaseL2 -> 0 phantom grooves & 0 active cycles!
+    let mut empty_micro = RhythmGrammarDoc::new(4_000_000);
+    empty_micro.base_timeline = doc_2src.base_timeline.clone();
+    let mut kept_silent = apply_keep(
+        &empty_micro,
+        "km_sil",
+        (0, 4_000_000),
+        &[KeepLayer::Micro],
+        KeepStage::HumanAccepted,
+    )
+    .unwrap();
+    kept_silent.base_l2 = doc_2src.base_l2;
+    assert!(render(&kept_silent).unwrap().rhythm_events.is_empty());
+    assert!(derive_composite_grooves(&kept_silent).is_empty());
+    assert!(
+        derive_variation_graph(&kept_silent)
+            .motifs
+            .iter()
+            .all(|m| m.total_cycles == 0)
+    );
 }

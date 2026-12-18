@@ -11,7 +11,8 @@ use ensomi_rhythm_ir::{
     derive_composite_grooves as core_derive_composite_grooves,
     derive_variation_graph as core_derive_variation_graph, lint_gt_l2 as core_lint_gt_l2,
     migrate_v1_to_v2 as core_migrate_v1_to_v2,
-    project_audition_clicks as core_project_audition_clicks, render as core_render,
+    project_audition_clicks as core_project_audition_clicks,
+    relabel_sound_id as core_relabel_sound_id, render as core_render,
     render_unchecked as core_render_unchecked, reopen_keep as core_reopen_keep,
     seed_base_from_keep as core_seed_base_from_keep, shift_ir as core_shift_ir,
     splice_c5_patch as core_splice_c5_patch, splice_c5_patch_unchecked, validate as core_validate,
@@ -272,4 +273,10 @@ pub fn derive_composite_grooves(doc_json: &str) -> Result<String, JsError> {
 pub fn derive_variation_graph(doc_json: &str) -> Result<String, JsError> {
     serde_json::to_string(&core_derive_variation_graph(&parse_doc(doc_json)?))
         .map_err(|e| err(e.to_string()))
+}
+
+#[wasm_bindgen(js_name = relabelSoundId)]
+pub fn relabel_sound_id(doc_json: &str, from_id: &str, to_id: &str) -> Result<String, JsError> {
+    let next = core_relabel_sound_id(&parse_doc(doc_json)?, from_id, to_id).map_err(err)?;
+    serde_json::to_string(&next).map_err(|e| err(e.to_string()))
 }

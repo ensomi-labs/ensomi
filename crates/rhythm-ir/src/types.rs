@@ -669,6 +669,14 @@ pub struct BaseL2 {
     pub sparse_events: Vec<SparseRhythmEvent>,
 }
 
+impl BaseL2 {
+    pub fn resolve_layer(&self, explicit: VoiceLayer, sound_id: Option<&str>) -> VoiceLayer {
+        sound_id
+            .and_then(|s| self.sources.get(s))
+            .map_or(explicit, |src| src.role_layer)
+    }
+}
+
 /// Canonical closed integer microsecond interval `[start_us, end_us]` on Z (matches Quint `QSpan`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

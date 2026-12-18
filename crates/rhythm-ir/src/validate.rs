@@ -491,6 +491,17 @@ pub fn validate_and_render(doc: &RhythmGrammarV2) -> Result<RenderedGrammarV2, V
                     ev.swing_policy,
                     &mut errs,
                 );
+                if let Some(src) = ev
+                    .sound_id
+                    .as_deref()
+                    .and_then(|s| doc.base_l2.sources.get(s))
+                    && ev.layer != src.role_layer
+                {
+                    errs.push(format!(
+                        "overlay '{}'.frozenMicro.events[{i}] layer {:?} contradicts source '{}' roleLayer {:?}",
+                        ov.id, ev.layer, src.id, src.role_layer
+                    ));
+                }
             }
             for (i, b) in fm.badges.iter().enumerate() {
                 check_emitter_attr(
@@ -883,39 +894,23 @@ pub fn check_invariants(
         }
         if let Some(ref fm) = ov.frozen_micro {
             let wins = &fm.windows;
-            let m_before: Vec<_> = br
-                .rhythm_events
-                .iter()
-                .filter(|e| wins.iter().any(|w| w.contains(e.at_us)))
-                .map(|e| {
-                    (
-                        e.at_us,
-                        e.layer,
-                        e.sound_id.as_deref(),
-                        &e.kind,
-                        e.salience,
-                        e.articulation,
-                        e.weight.to_bits(),
-                    )
-                })
-                .collect();
-            let m_after: Vec<_> = ar
-                .rhythm_events
-                .iter()
-                .filter(|e| wins.iter().any(|w| w.contains(e.at_us)))
-                .map(|e| {
-                    (
-                        e.at_us,
-                        e.layer,
-                        e.sound_id.as_deref(),
-                        &e.kind,
-                        e.salience,
-                        e.articulation,
-                        e.weight.to_bits(),
-                    )
-                })
-                .collect();
-            if m_before != m_after {
+            let snap = |evs: &[crate::types::RenderedRhythmEvent]| -> Vec<_> {
+                evs.iter()
+                    .filter(|e| wins.iter().any(|w| w.contains(e.at_us)))
+                    .map(|e| {
+                        (
+                            e.at_us,
+                            e.layer,
+                            e.sound_id.clone(),
+                            e.kind.clone(),
+                            e.salience,
+                            e.articulation,
+                            e.weight.to_bits(),
+                        )
+                    })
+                    .collect()
+            };
+            if snap(&br.rhythm_events) != snap(&ar.rhythm_events) {
                 violations.push(InvariantViolation {
                     kind: "keep_micro_violation".to_string(),
                     keep_id: Some(ov.id.clone()),
@@ -963,35 +958,21 @@ pub fn check_invariants(
                 errors: Vec::new(),
             });
         }
-        let ev_shifted: Vec<_> = sr
-            .rhythm_events
-            .iter()
-            .map(|e| {
-                (
-                    e.at_us.saturating_sub(delta),
-                    &e.kind,
-                    e.layer,
-                    e.sound_id.as_deref(),
-                    e.salience,
-                    e.articulation,
-                )
-            })
-            .collect();
-        let ev_orig: Vec<_> = ar
-            .rhythm_events
-            .iter()
-            .map(|e| {
-                (
-                    e.at_us,
-                    &e.kind,
-                    e.layer,
-                    e.sound_id.as_deref(),
-                    e.salience,
-                    e.articulation,
-                )
-            })
-            .collect();
-        if ev_shifted != ev_orig {
+        let snap_shift = |evs: &[crate::types::RenderedRhythmEvent], sub: i64| -> Vec<_> {
+            evs.iter()
+                .map(|e| {
+                    (
+                        e.at_us.saturating_sub(sub),
+                        e.kind.clone(),
+                        e.layer,
+                        e.sound_id.clone(),
+                        e.salience,
+                        e.articulation,
+                    )
+                })
+                .collect()
+        };
+        if snap_shift(&sr.rhythm_events, delta) != snap_shift(&ar.rhythm_events, 0) {
             violations.push(InvariantViolation {
                 kind: "p8_shift_micro_drift".to_string(),
                 keep_id: None,
@@ -1043,7 +1024,7 @@ pub fn canonical_signature(doc: &RhythmGrammarV2, scope_us: Option<(i64, i64)>) 
         || r.rhythm_events.iter().any(|x| x.sound_id.is_some());
 
     let json_bytes = if has_sound_id {
-        let e = active_evs
+        let e: Vec<_> = active_evs
             .iter()
             .map(|x| {
                 (
@@ -1058,7 +1039,7 @@ pub fn canonical_signature(doc: &RhythmGrammarV2, scope_us: Option<(i64, i64)>) 
             .collect();
         serde_json::to_vec(&Payload { b, e }).expect("payload serializes")
     } else {
-        let e = active_evs
+        let e: Vec<_> = active_evs
             .iter()
             .map(|x| {
                 (

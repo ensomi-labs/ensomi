@@ -14,10 +14,10 @@
 //!   with composable `seed_base_from_keep` for HITL callers that want to materialize frozen state first.
 
 use crate::curve::{
-    build_swing_index, compute_epoch_segments, effective_swing, eval_epoch_segs_us,
+    build_swing_index, compute_epoch_segments, effective_swing, eval_epoch_segs_us, is_pow2,
     swing_warp_frac, time_to_q_bounds_on_segs,
 };
-use crate::rational::{Frac128, Rational};
+use crate::rational::{Frac128, Rational, rat_rem_euclid};
 use crate::render::{
     intersect_windows_half_open, merge_ranges, owner_index, render_unchecked,
     subtract_windows_half_open, winning_windows,
@@ -25,10 +25,10 @@ use crate::render::{
 use crate::types::{
     AltReadingSummary, BadgeKind, BeatKeyframe, BeatObservationMask, BreakSpan, C5Patch,
     CueSnapLock, FreePinLock, FrozenBeatsSlice, FrozenCurveSegment, FrozenMicroSlice, InterpMode,
-    Junction, KeepLayer, KeepOverlay, KeepStage, MAX_EVENT_OFFSET_US, MotifInstance, PointLocks,
-    PulseEpoch, Realization, Regime, RenderedBeat, RhythmGrammarV2, SparseRhythmEvent,
-    StandaloneBeat, SwingPolicy, TimeFieldSpan, TimeWindow, TimelineElement, UnbeatLock,
-    VoiceLayer,
+    Junction, KeepLayer, KeepOverlay, KeepStage, MAX_EVENT_OFFSET_US, MAX_L2_DIVISIONS,
+    MotifInstance, PointLocks, PulseEpoch, Realization, Regime, RenderedBeat, RhythmGrammarV2,
+    SparseRhythmEvent, StandaloneBeat, SwingPolicy, SwingSpec, TimeFieldSpan, TimeWindow,
+    TimelineElement, UnbeatLock, VoiceLayer,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -1489,13 +1489,21 @@ pub fn seed_base_from_keep(
                 && let Some(t_straight) = eval_base_grid_us(&e.epoch_id, e.q, SwingPolicy::Straight)
             {
                 let off_straight = e.at_us.saturating_sub(t_straight);
-                if (offset_us.unsigned_abs() > (MAX_EVENT_OFFSET_US as u64)
-                    && off_straight.unsigned_abs() <= (MAX_EVENT_OFFSET_US as u64))
-                    || (off_straight == 0 && offset_us != 0)
+                if off_straight.unsigned_abs() < offset_us.unsigned_abs()
+                    && off_straight.unsigned_abs() <= (MAX_EVENT_OFFSET_US as u64)
                 {
                     chosen_policy = SwingPolicy::Straight;
                     offset_us = off_straight;
                 }
+            }
+            if offset_us.unsigned_abs() > (MAX_EVENT_OFFSET_US as u64)
+                && let Some((pol, off)) =
+                    infer_dyadic_swing_override(e.q, e.at_us, offset_us, |q, p| {
+                        eval_base_grid_us(&e.epoch_id, q, p)
+                    })
+            {
+                chosen_policy = pol;
+                offset_us = off;
             }
             let seeded_layer = if !out.base_l2.sources.is_empty() && e.sound_id.is_some() {
                 VoiceLayer::Pulse
@@ -1633,10 +1641,51 @@ pub fn shift_ir(doc: &RhythmGrammarV2, delta_us: i64) -> RhythmGrammarV2 {
     out
 }
 
+fn infer_dyadic_swing_override(
+    q: Rational,
+    at_us: i64,
+    best_off: i64,
+    eval_us: impl Fn(Rational, SwingPolicy) -> Option<i64>,
+) -> Option<(SwingPolicy, i64)> {
+    let q_f = q.to_frac128();
+    let q_i = q_f.floor_i64();
+    let u = q_f - Frac128::from_int(q_i);
+    if !is_pow2(u.den) || !(2..=i128::from(2 * MAX_L2_DIVISIONS)).contains(&u.den) {
+        return None;
+    }
+    let (g, c) = ((u.den / 2) as i64, (u.num / 2) as i64);
+    let t0 = eval_us(Rational::new(q_i * g + c, g).ok()?, SwingPolicy::Straight)?;
+    let t1 = eval_us(
+        Rational::new(q_i * g + c + 1, g).ok()?,
+        SwingPolicy::Straight,
+    )?;
+    if t1 <= t0 {
+        return None;
+    }
+    let r_raw = Frac128::new(i128::from(at_us - t0), i128::from(t1 - t0)).limit_denominator(100);
+    let ratio = Rational::from_frac_bounded(r_raw).ok()?.clamp(
+        Rational::new_raw(9, 20).expect("9/20"),
+        Rational::new_raw(4, 5).expect("4/5"),
+    );
+    if ratio == Rational::new_raw(1, 2).expect("1/2") {
+        return None;
+    }
+    let pol = SwingPolicy::Override(SwingSpec { grid_div: g, ratio });
+    let off = at_us.saturating_sub(eval_us(q, pol)?);
+    (off.unsigned_abs() < best_off.unsigned_abs()).then_some((pol, off))
+}
+
 /// Non-destructively merges or renames `from_id -> to_id` across `BaseL2` and `KeepOverlay.frozen_micro` (`F04`).
-pub fn relabel_sound_id(doc: &RhythmGrammarV2, from_id: &str, to_id: &str) -> RhythmGrammarV2 {
+pub fn relabel_sound_id(
+    doc: &RhythmGrammarV2,
+    from_id: &str,
+    to_id: &str,
+) -> Result<RhythmGrammarV2, String> {
+    if from_id.is_empty() || to_id.is_empty() {
+        return Err("relabel_sound_id requires non-empty from_id and to_id".to_string());
+    }
     if from_id == to_id {
-        return doc.clone();
+        return Ok(doc.clone());
     }
     let mut out = doc.clone();
     if let Some(mut old_src) = out.base_l2.sources.remove(from_id) {
@@ -1650,28 +1699,86 @@ pub fn relabel_sound_id(doc: &RhythmGrammarV2, from_id: &str, to_id: &str) -> Rh
         }
     }
     let tl = out.base_l2.sources.get(to_id).map(|s| s.role_layer);
-    for inst in out
-        .base_l2
-        .instances
-        .iter_mut()
-        .filter(|i| i.sound_id.as_deref() == Some(from_id))
-    {
-        inst.sound_id = Some(to_id.to_string());
-        if tl.is_some() {
-            inst.layer = VoiceLayer::Pulse;
+    for inst in &mut out.base_l2.instances {
+        if inst.sound_id.as_deref() == Some(from_id) {
+            inst.sound_id = Some(to_id.to_string());
+            if tl.is_some() {
+                inst.layer = VoiceLayer::Pulse;
+            }
         }
     }
-    for sev in out
-        .base_l2
-        .sparse_events
-        .iter_mut()
-        .filter(|s| s.sound_id.as_deref() == Some(from_id))
-    {
-        sev.sound_id = Some(to_id.to_string());
-        if tl.is_some() {
-            sev.layer = VoiceLayer::Pulse;
+    out.base_l2.instances.sort_by_key(|a| {
+        (
+            a.sound_id.as_deref() == Some(to_id),
+            a.epoch_id.clone(),
+            a.q_start,
+            a.q_end,
+            a.id.clone(),
+        )
+    });
+    let mut coalesced: Vec<MotifInstance> = Vec::with_capacity(out.base_l2.instances.len());
+    for inst in out.base_l2.instances.drain(..) {
+        let lq = out
+            .base_l2
+            .motifs
+            .get(&inst.motif_id)
+            .map_or(Rational::ZERO, |m| m.length_q);
+        if inst.sound_id.as_deref() == Some(to_id)
+            && lq.num() > 0
+            && let Some(p) = coalesced.iter_mut().rev().find(|p| {
+                p.sound_id.as_deref() == Some(to_id)
+                    && (&p.epoch_id, p.layer, &p.motif_id, p.swing_policy)
+                        == (
+                            &inst.epoch_id,
+                            inst.layer,
+                            &inst.motif_id,
+                            inst.swing_policy,
+                        )
+                    && rat_rem_euclid(p.q_origin, lq) == rat_rem_euclid(inst.q_origin, lq)
+                    && inst.q_start <= p.q_end
+            })
+        {
+            p.q_end = p.q_end.max(inst.q_end);
+        } else {
+            coalesced.push(inst);
         }
     }
+    out.base_l2.instances = coalesced;
+
+    let rank = |s: &SparseRhythmEvent| {
+        use crate::types::Articulation::{Mute, Rest};
+        (
+            !matches!(s.articulation, Mute | Rest),
+            s.salience.priority(),
+            s.weight
+                .unwrap_or_else(|| s.salience.default_weight())
+                .to_bits(),
+        )
+    };
+    let mut seen_sp: HashMap<(String, VoiceLayer, Rational), usize> = HashMap::new();
+    let mut dedup_sp: Vec<SparseRhythmEvent> = Vec::with_capacity(out.base_l2.sparse_events.len());
+    for mut sev in out.base_l2.sparse_events.drain(..) {
+        if sev.sound_id.as_deref() == Some(from_id) {
+            sev.sound_id = Some(to_id.to_string());
+            if tl.is_some() {
+                sev.layer = VoiceLayer::Pulse;
+            }
+        }
+        if sev.sound_id.as_deref() == Some(to_id)
+            && let Some(&idx) = seen_sp.get(&(sev.epoch_id.clone(), sev.layer, sev.q))
+        {
+            if rank(&sev) > rank(&dedup_sp[idx]) {
+                dedup_sp[idx] = sev;
+            }
+        } else {
+            if sev.sound_id.as_deref() == Some(to_id) {
+                seen_sp.insert((sev.epoch_id.clone(), sev.layer, sev.q), dedup_sp.len());
+            }
+            dedup_sp.push(sev);
+        }
+    }
+    out.base_l2.sparse_events = dedup_sp;
+
     for fm in out
         .overlays
         .iter_mut()
@@ -1698,5 +1805,5 @@ pub fn relabel_sound_id(doc: &RhythmGrammarV2, from_id: &str, to_id: &str) -> Rh
             }
         }
     }
-    out
+    Ok(out)
 }

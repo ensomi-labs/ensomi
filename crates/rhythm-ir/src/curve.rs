@@ -194,7 +194,7 @@ pub fn eval_epoch_segs_us(segs: &[FrozenCurveSegment], q_ref: Frac128) -> Option
     None
 }
 
-const fn is_pow2(d: i128) -> bool {
+pub(crate) const fn is_pow2(d: i128) -> bool {
     d > 0 && (d & (d - 1)) == 0
 }
 

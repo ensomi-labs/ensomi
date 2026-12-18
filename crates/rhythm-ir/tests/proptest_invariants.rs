@@ -577,7 +577,7 @@ proptest! {
         let seeded = seed_base_from_keep(&kept, (k_lo, k_hi), &layers);
         prop_assert!(validate(&seeded).is_empty(), "seed errors: {:?}", validate(&seeded));
 
-        let relabeled = relabel_sound_id(&seeded, "src_2", "src_1");
+        let relabeled = relabel_sound_id(&seeded, "src_2", "src_1").unwrap();
         prop_assert!(validate(&relabeled).is_empty());
         let inv = check_invariants(&relabeled, &relabeled, Some(delta_us));
         prop_assert!(inv.ok, "P8 shift violations: {:?}", inv.violations);
