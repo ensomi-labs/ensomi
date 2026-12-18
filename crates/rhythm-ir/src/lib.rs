@@ -7,6 +7,7 @@
 
 pub mod audition;
 pub mod curve;
+pub mod derive;
 pub mod migrate;
 pub mod overlay;
 pub mod rational;
@@ -18,18 +19,21 @@ pub mod validate;
 pub use audition::{classify_visual_tier, project_audition_clicks};
 pub use curve::{
     active_epoch_q_bounds, active_swing, build_swing_index, compute_epoch_segments,
-    eval_epoch_segs_us, eval_segment_us, exact_hermite_deriv_bounds, pchip_slopes, swing_warp_frac,
-    time_to_q_bounds_on_segs,
+    effective_swing, eval_epoch_segs_us, eval_segment_us, exact_hermite_deriv_bounds, pchip_slopes,
+    swing_warp_frac, time_to_q_bounds_on_segs,
 };
+pub use derive::{canonicalize_l2, derive_composite_grooves, derive_variation_graph, validate_cnf};
 pub use migrate::{migrate_v1_to_v2, migrate_v1_value_to_v2};
 pub use overlay::{
-    apply_keep_unchecked, reopen_keep, seed_base_from_keep, shift_ir, splice_c5_patch_unchecked,
+    apply_keep_unchecked, relabel_sound_id, reopen_keep, seed_base_from_keep, shift_ir,
+    splice_c5_patch_unchecked,
 };
 pub use rational::{
     DEFAULT_SR, ExactUs, Frac128, JS_MAX_SAFE_INT, MAX_EXACT_US_DEN, MAX_Q_DEN, Rational,
     floor_half_up_f64, us_to_sample,
 };
 pub use render::render_unchecked;
+pub use sha256::{sha256, sha256_hex16};
 pub use types::*;
 pub use validate::{
     canonical_signature, check_invariants, lint_gt_l2, validate, validate_and_render,

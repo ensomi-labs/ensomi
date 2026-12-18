@@ -93,7 +93,9 @@ fn is_one_q(v: &Rational) -> bool {
     v.is_one()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Salience {
     Accent,
@@ -124,7 +126,9 @@ impl Salience {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Articulation {
     #[default]
@@ -140,7 +144,9 @@ impl Articulation {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum VoiceLayer {
     #[default]
@@ -256,14 +262,14 @@ pub enum ClickMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MeterSpec {
     pub numerator: i64,
     pub denominator: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EpochGauge {
     #[serde(default = "default_one_q", skip_serializing_if = "is_one_q")]
     pub scale: Rational,
@@ -296,7 +302,7 @@ impl EpochGauge {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BeatKeyframe {
     pub q_ref: Rational,
     pub at_us: ExactUs,
@@ -309,7 +315,7 @@ pub struct BeatKeyframe {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PulseEpoch {
     pub id: String,
     pub range_us: (i64, i64),
@@ -325,14 +331,14 @@ pub struct PulseEpoch {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BreakSpan {
     pub id: String,
     pub range_us: (i64, i64),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StandaloneBeat {
     pub id: String,
     pub at_us: i64,
@@ -371,8 +377,8 @@ impl TimelineElement {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SwingSpec {
     #[serde(default = "default_one_i64")]
     pub grid_div: i64,
@@ -380,8 +386,50 @@ pub struct SwingSpec {
     pub ratio: Rational,
 }
 
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SwingPolicy {
+    #[default]
+    Inherit,
+    Straight,
+    Override(SwingSpec),
+}
+
+impl SwingPolicy {
+    pub const fn is_inherit(&self) -> bool {
+        matches!(self, Self::Inherit)
+    }
+}
+
+/// Song-local open-vocabulary rhythmic sound class (`D1 = A`: zero hardcoded SoundFont taxonomy).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SourcePrototype {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "VoiceLayer::is_pulse")]
+    pub role_layer: VoiceLayer,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anchor_exemplars_us: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<String>,
+}
+
+impl SourcePrototype {
+    pub fn new(id: impl Into<String>, role_layer: VoiceLayer) -> Self {
+        Self {
+            id: id.into(),
+            role_layer,
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SpanTupletSpec {
     pub span_beats: Rational,
     pub count: i64,
@@ -470,7 +518,7 @@ impl<'de> Deserialize<'de> for TimeFieldSpan {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MotifEvent {
     pub dq: Rational,
     #[serde(default, skip_serializing_if = "Salience::is_normal")]
@@ -486,7 +534,7 @@ pub struct MotifEvent {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MotifDef {
     pub id: String,
     pub length_q: Rational,
@@ -496,7 +544,7 @@ pub struct MotifDef {
     pub lead_in_q: Rational,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MotifInstance {
     pub id: String,
     pub epoch_id: String,
@@ -505,6 +553,8 @@ pub struct MotifInstance {
     pub q_end: Rational,
     pub layer: VoiceLayer,
     pub q_origin: Rational,
+    pub sound_id: Option<String>,
+    pub swing_policy: SwingPolicy,
 }
 
 impl Serialize for MotifInstance {
@@ -514,6 +564,12 @@ impl Serialize for MotifInstance {
             count += 1;
         }
         if self.q_origin != self.q_start {
+            count += 1;
+        }
+        if self.sound_id.is_some() {
+            count += 1;
+        }
+        if !self.swing_policy.is_inherit() {
             count += 1;
         }
         let mut st = serializer.serialize_struct("MotifInstance", count)?;
@@ -527,6 +583,12 @@ impl Serialize for MotifInstance {
         }
         if self.q_origin != self.q_start {
             st.serialize_field("qOrigin", &self.q_origin)?;
+        }
+        if let Some(ref sid) = self.sound_id {
+            st.serialize_field("soundId", sid)?;
+        }
+        if !self.swing_policy.is_inherit() {
+            st.serialize_field("swingPolicy", &self.swing_policy)?;
         }
         st.end()
     }
@@ -546,6 +608,10 @@ impl<'de> Deserialize<'de> for MotifInstance {
             layer: VoiceLayer,
             #[serde(default)]
             q_origin: Option<Rational>,
+            #[serde(default)]
+            sound_id: Option<String>,
+            #[serde(default)]
+            swing_policy: SwingPolicy,
         }
         let raw = Raw::deserialize(deserializer)?;
         Ok(Self {
@@ -556,18 +622,24 @@ impl<'de> Deserialize<'de> for MotifInstance {
             q_end: raw.q_end,
             layer: raw.layer,
             q_origin: raw.q_origin.unwrap_or(raw.q_start),
+            sound_id: raw.sound_id,
+            swing_policy: raw.swing_policy,
         })
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SparseRhythmEvent {
     pub id: String,
     pub epoch_id: String,
     pub q: Rational,
     #[serde(default, skip_serializing_if = "VoiceLayer::is_pulse")]
     pub layer: VoiceLayer,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound_id: Option<String>,
+    #[serde(default, skip_serializing_if = "SwingPolicy::is_inherit")]
+    pub swing_policy: SwingPolicy,
     #[serde(default, skip_serializing_if = "Salience::is_normal")]
     pub salience: Salience,
     #[serde(default, skip_serializing_if = "Articulation::is_hit")]
@@ -583,8 +655,10 @@ pub struct SparseRhythmEvent {
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BaseL2 {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sources: BTreeMap<String, SourcePrototype>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub time_fields: Vec<TimeFieldSpan>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -597,7 +671,7 @@ pub struct BaseL2 {
 
 /// Canonical closed integer microsecond interval `[start_us, end_us]` on Z (matches Quint `QSpan`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TimeWindow {
     pub start_us: i64,
     pub end_us: i64,
@@ -642,7 +716,7 @@ impl TimeWindow {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FrozenCurveSegment {
     pub epoch_id: String,
     #[serde(default, skip_serializing_if = "EpochGauge::is_default")]
@@ -690,7 +764,7 @@ impl FrozenCurveSegment {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RenderedBeat {
     pub epoch_id: String,
     pub q: i64,
@@ -732,7 +806,7 @@ impl RenderedBeat {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RenderedRhythmEvent {
     pub source_id: String,
     pub epoch_id: String,
@@ -742,6 +816,10 @@ pub struct RenderedRhythmEvent {
     pub kind: String,
     #[serde(default, skip_serializing_if = "VoiceLayer::is_pulse")]
     pub layer: VoiceLayer,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound_id: Option<String>,
+    #[serde(default, skip_serializing_if = "SwingPolicy::is_inherit")]
+    pub swing_policy: SwingPolicy,
     #[serde(default)]
     pub salience: Salience,
     #[serde(default, skip_serializing_if = "Articulation::is_hit")]
@@ -769,6 +847,8 @@ impl RenderedRhythmEvent {
             sample: us_to_sample(next_us, sr),
             kind: self.kind.clone(),
             layer: self.layer,
+            sound_id: self.sound_id.clone(),
+            swing_policy: self.swing_policy,
             salience: self.salience,
             articulation: self.articulation,
             resolves_beat_q: self.resolves_beat_q,
@@ -781,7 +861,7 @@ impl RenderedRhythmEvent {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct L2Badge {
     pub source_id: String,
     pub epoch_id: String,
@@ -800,6 +880,8 @@ pub struct L2Badge {
     /// R03: `Option<VoiceLayer>` omitted ONLY when `None` (never omits `Some(VoiceLayer::Pulse)`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layer: Option<VoiceLayer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound_id: Option<String>,
 }
 
 impl L2Badge {
@@ -814,7 +896,7 @@ impl L2Badge {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FrozenBeatsSlice {
     pub windows: Vec<TimeWindow>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -826,7 +908,7 @@ pub struct FrozenBeatsSlice {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FrozenMicroSlice {
     pub windows: Vec<TimeWindow>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -836,7 +918,7 @@ pub struct FrozenMicroSlice {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct KeepOverlay {
     pub id: String,
     pub range_us: (i64, i64),
@@ -849,14 +931,14 @@ pub struct KeepOverlay {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FreePinLock {
     pub beat_id: String,
     pub at_us: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CueSnapLock {
     pub beat_id: String,
     pub at_us: i64,
@@ -865,7 +947,7 @@ pub struct CueSnapLock {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UnbeatLock {
     pub unbeat_id: String,
     pub at_us: i64,
@@ -874,7 +956,7 @@ pub struct UnbeatLock {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PointLocks {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub free_pins: Vec<FreePinLock>,
@@ -896,7 +978,7 @@ impl PointLocks {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BeatObservationMask {
     pub epoch_id: String,
     pub q: i64,
@@ -906,7 +988,7 @@ pub struct BeatObservationMask {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AltReadingSummary {
     pub label: String,
     pub scope_us: (i64, i64),
@@ -915,7 +997,7 @@ pub struct AltReadingSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RhythmGrammarV2 {
     #[serde(default = "default_version")]
     pub version: String,
@@ -952,8 +1034,10 @@ impl RhythmGrammarV2 {
     }
 }
 
+pub type RhythmGrammarDoc = RhythmGrammarV2;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EpochSummary {
     #[serde(rename_all = "camelCase")]
     PulseEpoch {
@@ -977,7 +1061,7 @@ pub enum EpochSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RenderedGrammarV2 {
     pub version: String,
     pub duration_us: i64,
@@ -990,7 +1074,7 @@ pub struct RenderedGrammarV2 {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AuditionClick {
     pub at_us: i64,
     pub sample: i64,
@@ -999,7 +1083,7 @@ pub struct AuditionClick {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InvariantViolation {
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1009,16 +1093,94 @@ pub struct InvariantViolation {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InvariantReport {
     pub ok: bool,
     pub violations: Vec<InvariantViolation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct C5Patch {
     pub timeline: Vec<TimelineElement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub l2: Option<BaseL2>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CompositeGrooveMember {
+    pub instance_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound_id: Option<String>,
+    #[serde(default, skip_serializing_if = "VoiceLayer::is_pulse")]
+    pub layer: VoiceLayer,
+    pub motif_id: String,
+    pub length_q: Rational,
+    #[serde(default, skip_serializing_if = "is_zero_q")]
+    pub phase_offset_q: Rational,
+    #[serde(default, skip_serializing_if = "SwingPolicy::is_inherit")]
+    pub swing_policy: SwingPolicy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CompositeGroove {
+    pub groove_id: String,
+    pub epoch_id: String,
+    pub q_start: Rational,
+    pub q_end: Rational,
+    pub cycle_length_q: Rational,
+    pub members: Vec<CompositeGrooveMember>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MotifVariationNode {
+    pub motif_id: String,
+    pub length_q: Rational,
+    pub structural_event_count: usize,
+    pub total_cycles: i64,
+    pub max_per_sound_cycles: i64,
+    pub per_sound_cycles: BTreeMap<String, i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VariationEdge {
+    pub from_motif_id: String,
+    pub to_motif_id: String,
+    pub length_q: Rational,
+    pub delta_struct: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added_dqs: Vec<Rational>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_dqs: Vec<Rational>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modified_dqs: Vec<Rational>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_sounds: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SparseCycleVariation {
+    pub instance_id: String,
+    pub epoch_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound_id: Option<String>,
+    pub motif_id: String,
+    pub cycle_q_start: Rational,
+    pub cycle_q_end: Rational,
+    pub delta_struct: usize,
+    pub sparse_event_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VariationGraph {
+    pub motifs: Vec<MotifVariationNode>,
+    pub edges: Vec<VariationEdge>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sparse_turnarounds: Vec<SparseCycleVariation>,
 }

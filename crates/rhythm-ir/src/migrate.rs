@@ -7,8 +7,8 @@ use crate::rational::{DEFAULT_SR, ExactUs, Frac128, MAX_Q_DEN, Rational};
 use crate::types::{
     Articulation, BaseL2, BeatKeyframe, BeatObservationMask, BreakSpan, EpochGauge, IR_V2_VERSION,
     InterpMode, Junction, MeterSpec, MotifDef, MotifEvent, MotifInstance, PointLocks, PulseEpoch,
-    Regime, RhythmGrammarV2, Salience, SpanTupletSpec, StandaloneBeat, SwingSpec, TimeFieldSpan,
-    TimelineElement, VoiceLayer,
+    Regime, RhythmGrammarV2, Salience, SpanTupletSpec, StandaloneBeat, SwingPolicy, SwingSpec,
+    TimeFieldSpan, TimelineElement, VoiceLayer,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -727,6 +727,8 @@ pub fn migrate_v1_value_to_v2(v1: &Value, factor_motifs: bool) -> Result<RhythmG
                     q_end: qe,
                     layer: VoiceLayer::Pulse,
                     q_origin: qs,
+                    sound_id: None,
+                    swing_policy: SwingPolicy::Inherit,
                 });
             }
         }
@@ -741,6 +743,7 @@ pub fn migrate_v1_value_to_v2(v1: &Value, factor_motifs: bool) -> Result<RhythmG
         sample_rate_hz,
         base_timeline: base_tl,
         base_l2: BaseL2 {
+            sources: BTreeMap::new(),
             time_fields,
             motifs,
             instances: insts,

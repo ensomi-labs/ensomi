@@ -196,6 +196,7 @@ fn arb_valid_doc() -> impl Strategy<Value = RhythmGrammarV2> {
                     }),
                 ];
                 doc.base_l2 = BaseL2 {
+                    sources: BTreeMap::new(),
                     time_fields: vec![
                         TimeFieldSpan {
                             id: "tf_sw".into(),
@@ -234,12 +235,16 @@ fn arb_valid_doc() -> impl Strategy<Value = RhythmGrammarV2> {
                         q_end: Rational::from_int(cur_q),
                         layer: VoiceLayer::Pulse,
                         q_origin: Rational::from_int(0),
+                        sound_id: None,
+                        swing_policy: SwingPolicy::Inherit,
                     }],
                     sparse_events: vec![SparseRhythmEvent {
                         id: "sp_1".into(),
                         epoch_id: "ep_2".into(),
                         q: Rational::new(3, 2).unwrap(),
                         layer,
+                        sound_id: None,
+                        swing_policy: SwingPolicy::Inherit,
                         salience: sal,
                         articulation: Articulation::Hit,
                         resolves_beat_q: None,
@@ -401,5 +406,184 @@ proptest! {
         let prod = eu1.to_frac128() * q1.to_frac128();
         let _ = sum.floor_half_up();
         let _ = prod.floor_half_up();
+    }
+
+    #[test]
+    fn prop_multisource_d1a_d2a_keep_c5_shift_roundtrip_and_derived_views(
+        period_us in 380_000i64..680_000i64,
+        swing_a in 54i64..66i64,
+        swing_b in 54i64..66i64,
+        use_straight_hat in any::<bool>(),
+        layers in arb_keep_layers(),
+        delta_us in -50_000i64..1_200_000i64,
+    ) {
+        let total_q = 16i64;
+        let dur = 100_000 + total_q * period_us + 200_000;
+        let ep_end = 100_000 + total_q * period_us;
+        let mut doc = RhythmGrammarV2::new(dur);
+        doc.base_timeline = vec![TimelineElement::PulseEpoch(PulseEpoch {
+            id: "ep_ms".into(),
+            range_us: (100_000, ep_end),
+            keyframes: vec![
+                BeatKeyframe {
+                    q_ref: Rational::ZERO,
+                    at_us: ExactUs::from_int(100_000),
+                    hold_us: 0,
+                    interp_to_next: InterpMode::Linear,
+                    downbeat: Some(true),
+                },
+                BeatKeyframe {
+                    q_ref: Rational::from_int(total_q),
+                    at_us: ExactUs::from_int(ep_end),
+                    hold_us: 0,
+                    interp_to_next: InterpMode::Linear,
+                    downbeat: None,
+                },
+            ],
+            gauge: EpochGauge {
+                scale: Rational::ONE,
+                phase_offset: Rational::ZERO,
+                meter: Some(MeterSpec { numerator: 4, denominator: 4 }),
+                downbeat_mod_q: Some(0),
+            },
+            end_inclusive: false,
+            regime: Regime::Auto,
+            junction_from_prev: Junction::SongStart,
+        })];
+
+        let mut s0 = SourcePrototype::new("src_0", VoiceLayer::Pulse);
+        s0.anchor_exemplars_us = vec![100_000];
+        doc.base_l2.sources.insert("src_0".into(), s0);
+        doc.base_l2.sources.insert("src_1".into(), SourcePrototype::new("src_1", VoiceLayer::Accent));
+        doc.base_l2.sources.insert("src_2".into(), SourcePrototype::new("src_2", VoiceLayer::Counter));
+        doc.base_l2.time_fields.push(TimeFieldSpan {
+            id: "tf_sw".into(),
+            epoch_id: "ep_ms".into(),
+            q_start: Rational::ZERO,
+            q_end: Rational::from_int(total_q),
+            q_origin: Rational::ZERO,
+            divisions: vec![],
+            swing: Some(SwingSpec { grid_div: 2, ratio: Rational::new(swing_a, 100).unwrap() }),
+            span_tuplets: vec![],
+        });
+        doc.base_l2.motifs.insert(
+            "m_base".into(),
+            MotifDef {
+                id: "m_base".into(),
+                length_q: Rational::from_int(4),
+                lead_in_q: Rational::ZERO,
+                events: vec![
+                    MotifEvent {
+                        dq: Rational::ZERO,
+                        salience: Salience::Accent,
+                        articulation: Articulation::Hit,
+                        resolves_dq: None,
+                        weight: None,
+                        offset_us: 0,
+                    },
+                    MotifEvent {
+                        dq: Rational::new(1, 4).unwrap(),
+                        salience: Salience::Normal,
+                        articulation: Articulation::Hit,
+                        resolves_dq: None,
+                        weight: None,
+                        offset_us: 0,
+                    },
+                ],
+            },
+        );
+        doc.base_l2.motifs.insert(
+            "m_var".into(),
+            MotifDef {
+                id: "m_var".into(),
+                length_q: Rational::from_int(4),
+                lead_in_q: Rational::ZERO,
+                events: vec![
+                    MotifEvent {
+                        dq: Rational::ZERO,
+                        salience: Salience::Accent,
+                        articulation: Articulation::Hit,
+                        resolves_dq: None,
+                        weight: None,
+                        offset_us: 0,
+                    },
+                    MotifEvent {
+                        dq: Rational::new(1, 4).unwrap(),
+                        salience: Salience::Normal,
+                        articulation: Articulation::Hit,
+                        resolves_dq: None,
+                        weight: None,
+                        offset_us: 0,
+                    },
+                    MotifEvent {
+                        dq: Rational::new(7, 2).unwrap(),
+                        salience: Salience::Ghost,
+                        articulation: Articulation::Hit,
+                        resolves_dq: None,
+                        weight: None,
+                        offset_us: 0,
+                    },
+                ],
+            },
+        );
+
+        let hat_pol = if use_straight_hat {
+            SwingPolicy::Straight
+        } else {
+            SwingPolicy::Override(SwingSpec { grid_div: 2, ratio: Rational::new(swing_b, 100).unwrap() })
+        };
+        doc.base_l2.instances = vec![
+            MotifInstance {
+                id: "mi_0".into(),
+                epoch_id: "ep_ms".into(),
+                motif_id: "m_base".into(),
+                q_start: Rational::ZERO,
+                q_end: Rational::from_int(8),
+                sound_id: Some("src_0".into()),
+                ..Default::default()
+            },
+            MotifInstance {
+                id: "mi_0v".into(),
+                epoch_id: "ep_ms".into(),
+                motif_id: "m_var".into(),
+                q_start: Rational::from_int(8),
+                q_end: Rational::from_int(16),
+                q_origin: Rational::from_int(8),
+                sound_id: Some("src_0".into()),
+                ..Default::default()
+            },
+            MotifInstance {
+                id: "mi_2".into(),
+                epoch_id: "ep_ms".into(),
+                motif_id: "m_base".into(),
+                q_start: Rational::ZERO,
+                q_end: Rational::from_int(16),
+                sound_id: Some("src_2".into()),
+                swing_policy: hat_pol,
+                ..Default::default()
+            },
+        ];
+
+        prop_assert!(validate(&doc).is_empty());
+        let grooves = derive_composite_grooves(&doc);
+        prop_assert_eq!(grooves.len(), 2);
+        let vg = derive_variation_graph(&doc);
+        prop_assert_eq!(vg.edges.len(), 1);
+        prop_assert_eq!(vg.edges[0].delta_struct, 1);
+
+        let k_lo = 100_000 + 2 * period_us;
+        let k_hi = 100_000 + 10 * period_us;
+        let kept = apply_keep(&doc, "kp_ms", (k_lo, k_hi), &layers, KeepStage::HumanAccepted).unwrap();
+        let seeded = seed_base_from_keep(&kept, (k_lo, k_hi), &layers);
+        prop_assert!(validate(&seeded).is_empty(), "seed errors: {:?}", validate(&seeded));
+
+        let relabeled = relabel_sound_id(&seeded, "src_2", "src_1");
+        prop_assert!(validate(&relabeled).is_empty());
+        let inv = check_invariants(&relabeled, &relabeled, Some(delta_us));
+        prop_assert!(inv.ok, "P8 shift violations: {:?}", inv.violations);
+
+        let wire = serde_json::to_string(&relabeled).unwrap();
+        let decoded: RhythmGrammarV2 = serde_json::from_str(&wire).unwrap();
+        prop_assert_eq!(&decoded, &relabeled);
     }
 }

@@ -114,6 +114,7 @@ fn make_pchip_rubato_doc() -> RhythmGrammarV2 {
     let mut doc = RhythmGrammarV2::new(8_000_000);
     doc.base_timeline = vec![TimelineElement::PulseEpoch(ep)];
     doc.base_l2 = BaseL2 {
+        sources: BTreeMap::new(),
         time_fields: vec![TimeFieldSpan {
             id: "tf_sub".into(),
             epoch_id: "ep_rubato".into(),
@@ -133,6 +134,7 @@ fn make_pchip_rubato_doc() -> RhythmGrammarV2 {
             q_end: qi(16),
             layer: VoiceLayer::Pulse,
             q_origin: qi(0),
+            ..Default::default()
         }],
         sparse_events: vec![],
     };
@@ -169,6 +171,7 @@ fn make_carbon_base_doc() -> RhythmGrammarV2 {
     let mut doc = RhythmGrammarV2::new(10_000_000);
     doc.base_timeline = vec![TimelineElement::PulseEpoch(ep)];
     doc.base_l2 = BaseL2 {
+        sources: BTreeMap::new(),
         time_fields: vec![TimeFieldSpan {
             id: "tf_0".into(),
             epoch_id: "ep_0".into(),
@@ -188,6 +191,7 @@ fn make_carbon_base_doc() -> RhythmGrammarV2 {
             q_end: qi(20),
             layer: VoiceLayer::Pulse,
             q_origin: qi(0),
+            ..Default::default()
         }],
         sparse_events: vec![],
     };
@@ -256,6 +260,7 @@ fn test_passage_1_gt14_case1_anticipation_and_virtual_downbeat() {
     let mut doc = RhythmGrammarV2::new(141_556_304);
     doc.base_timeline = vec![TimelineElement::PulseEpoch(ep)];
     doc.base_l2 = BaseL2 {
+        sources: BTreeMap::new(),
         time_fields: vec![],
         motifs,
         instances: vec![MotifInstance {
@@ -266,6 +271,7 @@ fn test_passage_1_gt14_case1_anticipation_and_virtual_downbeat() {
             q_end: qi(20),
             layer: VoiceLayer::Pulse,
             q_origin: qi(8),
+            ..Default::default()
         }],
         sparse_events: vec![
             SparseRhythmEvent {
@@ -279,6 +285,7 @@ fn test_passage_1_gt14_case1_anticipation_and_virtual_downbeat() {
                 resolves_epoch_id: None,
                 weight: Some(1.08),
                 offset_us: 0,
+                ..Default::default()
             },
             SparseRhythmEvent {
                 id: "sp_rst".into(),
@@ -291,6 +298,7 @@ fn test_passage_1_gt14_case1_anticipation_and_virtual_downbeat() {
                 resolves_epoch_id: None,
                 weight: None,
                 offset_us: 0,
+                ..Default::default()
             },
         ],
     };
@@ -386,6 +394,7 @@ fn test_passage_2_gt14_case2_cross_barline_cymbal_vs_pulse() {
     let mut doc = RhythmGrammarV2::new(141_556_304);
     doc.base_timeline = vec![TimelineElement::PulseEpoch(ep)];
     doc.base_l2 = BaseL2 {
+        sources: BTreeMap::new(),
         time_fields: vec![],
         motifs,
         instances: vec![
@@ -397,6 +406,7 @@ fn test_passage_2_gt14_case2_cross_barline_cymbal_vs_pulse() {
                 q_end: qi(8),
                 layer: VoiceLayer::Pulse,
                 q_origin: qi(0),
+                ..Default::default()
             },
             MotifInstance {
                 id: "mi_cym".into(),
@@ -406,6 +416,7 @@ fn test_passage_2_gt14_case2_cross_barline_cymbal_vs_pulse() {
                 q_end: qi(6),
                 layer: VoiceLayer::Accent,
                 q_origin: qi(3),
+                ..Default::default()
             },
         ],
         sparse_events: vec![],
@@ -463,6 +474,7 @@ fn test_passage_3_returning_colocated_tuplet_and_motif() {
     let mut doc = RhythmGrammarV2::new(202_900_000);
     doc.base_timeline = vec![TimelineElement::PulseEpoch(ep)];
     doc.base_l2 = BaseL2 {
+        sources: BTreeMap::new(),
         time_fields: vec![TimeFieldSpan {
             id: "tf_tup".into(),
             epoch_id: "ep_drop1a".into(),
@@ -486,6 +498,7 @@ fn test_passage_3_returning_colocated_tuplet_and_motif() {
             q_end: qi(32),
             layer: VoiceLayer::Pulse,
             q_origin: qi(28),
+            ..Default::default()
         }],
         sparse_events: vec![],
     };
@@ -669,6 +682,7 @@ fn test_torture_cross_boundary_beats_only_keep_and_qorigin_phase() {
     let mut doc = RhythmGrammarV2::new(16_000_000);
     doc.base_timeline = vec![TimelineElement::PulseEpoch(ep.clone())];
     doc.base_l2 = BaseL2 {
+        sources: BTreeMap::new(),
         time_fields: vec![TimeFieldSpan {
             id: "tf_t".into(),
             epoch_id: "ep_bo".into(),
@@ -692,6 +706,7 @@ fn test_torture_cross_boundary_beats_only_keep_and_qorigin_phase() {
             q_end: qi(12),
             layer: VoiceLayer::Accent,
             q_origin: qi(0),
+            ..Default::default()
         }],
         sparse_events: vec![],
     };
@@ -726,6 +741,7 @@ fn test_torture_cross_boundary_beats_only_keep_and_qorigin_phase() {
     let mut clipped_doc = RhythmGrammarV2::new(16_000_000);
     clipped_doc.base_timeline = vec![TimelineElement::PulseEpoch(ep)];
     clipped_doc.base_l2 = BaseL2 {
+        sources: BTreeMap::new(),
         time_fields: vec![TimeFieldSpan {
             id: "tf_clip".into(),
             epoch_id: "ep_bo".into(),
@@ -749,6 +765,7 @@ fn test_torture_cross_boundary_beats_only_keep_and_qorigin_phase() {
             q_end: qi(8),
             layer: VoiceLayer::Accent,
             q_origin: qi(0),
+            ..Default::default()
         }],
         sparse_events: vec![],
     };
@@ -817,6 +834,7 @@ fn run_single_keep_pchip_drag(layers: &[KeepLayer]) {
             resolves_epoch_id: None,
             weight: None,
             offset_us: 0,
+            ..Default::default()
         });
         assert!(check_invariants(&kept_doc, &mutated, Some(17_321)).ok);
         assert!(
@@ -941,6 +959,7 @@ fn test_torture_overlapping_nested_keeps_and_partial_reopen_hole() {
         resolves_epoch_id: None,
         weight: None,
         offset_us: 0,
+        ..Default::default()
     });
     let r4 = render(&doc4).unwrap();
     let r5 = render(&doc5).unwrap();
@@ -1050,6 +1069,7 @@ fn test_torture_cross_boundary_anticipation_motif_and_tuplet() {
     let mut doc = RhythmGrammarV2::new(16_000_000);
     doc.base_timeline = vec![TimelineElement::PulseEpoch(ep)];
     doc.base_l2 = BaseL2 {
+        sources: BTreeMap::new(),
         time_fields: vec![TimeFieldSpan {
             id: "tf_t".into(),
             epoch_id: "ep_x".into(),
@@ -1073,6 +1093,7 @@ fn test_torture_cross_boundary_anticipation_motif_and_tuplet() {
             q_end: qi(12),
             layer: VoiceLayer::Accent,
             q_origin: qi(0),
+            ..Default::default()
         }],
         sparse_events: vec![
             SparseRhythmEvent {
@@ -1086,6 +1107,7 @@ fn test_torture_cross_boundary_anticipation_motif_and_tuplet() {
                 resolves_epoch_id: None,
                 weight: None,
                 offset_us: 0,
+                ..Default::default()
             },
             SparseRhythmEvent {
                 id: "sp_rst".into(),
@@ -1098,6 +1120,7 @@ fn test_torture_cross_boundary_anticipation_motif_and_tuplet() {
                 resolves_epoch_id: None,
                 weight: None,
                 offset_us: 0,
+                ..Default::default()
             },
         ],
     };
@@ -1299,6 +1322,7 @@ fn run_p8_shift_all_primitives(delta_us: i64) {
         }),
     ];
     doc.base_l2 = BaseL2 {
+        sources: BTreeMap::new(),
         time_fields: vec![
             TimeFieldSpan {
                 id: "tf_sw".into(),
@@ -1337,6 +1361,7 @@ fn run_p8_shift_all_primitives(delta_us: i64) {
             q_end: qi(8),
             layer: VoiceLayer::Pulse,
             q_origin: qi(0),
+            ..Default::default()
         }],
         sparse_events: vec![],
     };
@@ -1883,6 +1908,7 @@ fn test_p07_r2_beats_keep_to_r3_micro_keep_preserves_virtual_realization_and_pre
             resolves_epoch_id: None,
             weight: None,
             offset_us: 0,
+            ..Default::default()
         },
         SparseRhythmEvent {
             id: "sp_rst".into(),
@@ -1895,6 +1921,7 @@ fn test_p07_r2_beats_keep_to_r3_micro_keep_preserves_virtual_realization_and_pre
             resolves_epoch_id: None,
             weight: None,
             offset_us: 0,
+            ..Default::default()
         },
     ];
     let doc_r3 = apply_keep(
@@ -1950,6 +1977,7 @@ fn test_p08_narrowest_wins_swing_override_and_straight_fill() {
         junction_from_prev: Junction::SongStart,
     })];
     doc.base_l2 = BaseL2 {
+        sources: BTreeMap::new(),
         time_fields: vec![
             TimeFieldSpan {
                 id: "tf_epoch_60".into(),
@@ -2000,6 +2028,7 @@ fn test_p08_narrowest_wins_swing_override_and_straight_fill() {
             q_end: qi(16),
             layer: VoiceLayer::Pulse,
             q_origin: qi(0),
+            ..Default::default()
         }],
         sparse_events: vec![],
     };
@@ -2058,6 +2087,7 @@ fn test_p09_binary_swing_leaves_triplets_and_odd_tuplets_unwarped() {
         junction_from_prev: Junction::SongStart,
     })];
     doc.base_l2 = BaseL2 {
+        sources: BTreeMap::new(),
         time_fields: vec![
             TimeFieldSpan {
                 id: "tf_sw".into(),
@@ -2106,6 +2136,7 @@ fn test_p09_binary_swing_leaves_triplets_and_odd_tuplets_unwarped() {
             q_end: qi(1),
             layer: VoiceLayer::Pulse,
             q_origin: qi(0),
+            ..Default::default()
         }],
         sparse_events: vec![],
     };
@@ -2189,6 +2220,7 @@ fn test_p10_cross_epoch_lead_in_and_anticipation_resolution() {
         q_end: qi(2),
         layer: VoiceLayer::Pulse,
         q_origin: qi(0),
+        ..Default::default()
     });
     let rend = render(&doc).unwrap();
     let ant = rend
@@ -2229,6 +2261,7 @@ fn test_p10_cross_epoch_lead_in_and_anticipation_resolution() {
         q_end: qi(8),
         layer: VoiceLayer::Pulse,
         q_origin: qi(0),
+        ..Default::default()
     });
     let rs = render(&doc_start).unwrap();
     assert_eq!(
@@ -2256,6 +2289,7 @@ fn test_p11_sparse_override_precedence_mute_and_uniform_wire_defaults() {
             resolves_epoch_id: None,
             weight: None,
             offset_us: 0,
+            ..Default::default()
         },
         SparseRhythmEvent {
             id: "sp_rst".into(),
@@ -2268,6 +2302,7 @@ fn test_p11_sparse_override_precedence_mute_and_uniform_wire_defaults() {
             resolves_epoch_id: None,
             weight: None,
             offset_us: 0,
+            ..Default::default()
         },
         SparseRhythmEvent {
             id: "sp_mut".into(),
@@ -2280,6 +2315,7 @@ fn test_p11_sparse_override_precedence_mute_and_uniform_wire_defaults() {
             resolves_epoch_id: None,
             weight: None,
             offset_us: 0,
+            ..Default::default()
         },
     ];
     let rend = render(&doc).unwrap();
@@ -2368,6 +2404,7 @@ fn test_p12_offset_us_containment_click_dedup_and_validation() {
         resolves_epoch_id: None,
         weight: None,
         offset_us: -500_000,
+        ..Default::default()
     });
     let neg_errs = validate(&neg_doc);
     assert!(neg_errs.iter().any(|e| e.contains("offsetUs")));
@@ -2408,6 +2445,7 @@ fn test_p13_rest_invariant_signatures_audible_onbeat_salience_and_gt_lint() {
         resolves_epoch_id: None,
         weight: None,
         offset_us: 0,
+        ..Default::default()
     });
     let mut d3 = d1.clone();
     d3.base_l2.sparse_events.push(SparseRhythmEvent {
@@ -2421,6 +2459,7 @@ fn test_p13_rest_invariant_signatures_audible_onbeat_salience_and_gt_lint() {
         resolves_epoch_id: None,
         weight: None,
         offset_us: 0,
+        ..Default::default()
     });
     assert_eq!(
         canonical_signature(&d1, None),
@@ -2466,6 +2505,7 @@ fn test_p13_rest_invariant_signatures_audible_onbeat_salience_and_gt_lint() {
             q_end: qi(4),
             layer: VoiceLayer::Pulse,
             q_origin: qi(0),
+            ..Default::default()
         });
         let clicks: HashMap<i64, _> =
             project_audition_clicks(&render(&dm).unwrap(), ClickMode::BeatsSub)
@@ -2643,6 +2683,7 @@ fn test_s01a_r01_c5_right_flank_keep_beats_straddle() {
     let mut doc_a = RhythmGrammarV2::new(10_000_000);
     doc_a.base_timeline = vec![TimelineElement::PulseEpoch(ep0)];
     doc_a.base_l2 = BaseL2 {
+        sources: BTreeMap::new(),
         time_fields: vec![TimeFieldSpan {
             id: "tf_tup".into(),
             epoch_id: "ep_0".into(),
@@ -2666,6 +2707,7 @@ fn test_s01a_r01_c5_right_flank_keep_beats_straddle() {
             q_end: qi(20),
             layer: VoiceLayer::Pulse,
             q_origin: qi(0),
+            ..Default::default()
         }],
         sparse_events: vec![SparseRhythmEvent {
             id: "sp_75m".into(),
@@ -2678,6 +2720,7 @@ fn test_s01a_r01_c5_right_flank_keep_beats_straddle() {
             resolves_epoch_id: None,
             weight: None,
             offset_us: 0,
+            ..Default::default()
         }],
     };
     let doc_kept = apply_keep(
@@ -2773,6 +2816,7 @@ fn test_s01b_r02_c5_split_stencil_leadin_and_break_junction() {
     let mut doc_b = RhythmGrammarV2::new(10_000_000);
     doc_b.base_timeline = vec![TimelineElement::PulseEpoch(ep0)];
     doc_b.base_l2 = BaseL2 {
+        sources: BTreeMap::new(),
         time_fields: vec![],
         motifs,
         instances: vec![MotifInstance {
@@ -2783,6 +2827,7 @@ fn test_s01b_r02_c5_split_stencil_leadin_and_break_junction() {
             q_end: qi(20),
             layer: VoiceLayer::Pulse,
             q_origin: qi(0),
+            ..Default::default()
         }],
         sparse_events: vec![],
     };
@@ -2849,6 +2894,7 @@ fn test_s01b_r02_c5_split_stencil_leadin_and_break_junction() {
                 junction_from_prev: Junction::Continuous,
             })],
             l2: Some(BaseL2 {
+                sources: BTreeMap::new(),
                 time_fields: vec![],
                 motifs: patch_motifs,
                 instances: vec![MotifInstance {
@@ -2859,6 +2905,7 @@ fn test_s01b_r02_c5_split_stencil_leadin_and_break_junction() {
                     q_end: qi(8),
                     layer: VoiceLayer::Pulse,
                     q_origin: qi(0),
+                    ..Default::default()
                 }],
                 sparse_events: vec![],
             }),
@@ -2959,6 +3006,7 @@ fn test_s02a_r02_cross_scale_continuous_junction_leadin_and_displaced_q() {
         q_end: qi(4),
         layer: VoiceLayer::Pulse,
         q_origin: qi(0),
+        ..Default::default()
     });
     assert_eq!(
         render(&d12)
@@ -3013,6 +3061,7 @@ fn test_s02a_r02_cross_scale_continuous_junction_leadin_and_displaced_q() {
         q_end: qi(4),
         layer: VoiceLayer::Pulse,
         q_origin: qi(0),
+        ..Default::default()
     });
     assert_eq!(
         render(&d21_motif)
@@ -3037,6 +3086,7 @@ fn test_s02a_r02_cross_scale_continuous_junction_leadin_and_displaced_q() {
             resolves_epoch_id: Some("ep_u2".into()),
             weight: None,
             offset_us: 0,
+            ..Default::default()
         },
         SparseRhythmEvent {
             id: "sp_r_21".into(),
@@ -3049,6 +3099,7 @@ fn test_s02a_r02_cross_scale_continuous_junction_leadin_and_displaced_q() {
             resolves_epoch_id: None,
             weight: None,
             offset_us: 0,
+            ..Default::default()
         },
     ];
     let b0_u2 = render(&d21)
@@ -3126,6 +3177,7 @@ fn test_s02b_r02_prev_ep_under_keep_beats_replaced_by_c5() {
         q_end: qi(4),
         layer: VoiceLayer::Pulse,
         q_origin: qi(0),
+        ..Default::default()
     });
     let dk_kept = apply_keep(
         &dk0,
@@ -3212,6 +3264,7 @@ fn test_s03b_r03_wire_roundtrip_overlay_defaults_no_break_leak() {
         }),
     ];
     hitl_doc.base_l2 = BaseL2 {
+        sources: BTreeMap::new(),
         time_fields: vec![TimeFieldSpan {
             id: "tf_sw".into(),
             epoch_id: "ep_half_open".into(),
@@ -3234,6 +3287,7 @@ fn test_s03b_r03_wire_roundtrip_overlay_defaults_no_break_leak() {
             q_end: qi(5),
             layer: VoiceLayer::Pulse,
             q_origin: qi(0),
+            ..Default::default()
         }],
         sparse_events: vec![SparseRhythmEvent {
             id: "sp_rst_acc".into(),
@@ -3246,6 +3300,7 @@ fn test_s03b_r03_wire_roundtrip_overlay_defaults_no_break_leak() {
             resolves_epoch_id: None,
             weight: None,
             offset_us: 0,
+            ..Default::default()
         }],
     };
     let hitl_kept = apply_keep(
@@ -3397,6 +3452,7 @@ fn test_w7_f01_ap06b_left_flank_epoch_id_isolation_preserves_displaced_q_and_kep
         junction_from_prev: Junction::SongStart,
     })];
     doc.base_l2 = BaseL2 {
+        sources: BTreeMap::new(),
         time_fields: vec![],
         motifs,
         instances: vec![MotifInstance {
@@ -3407,6 +3463,7 @@ fn test_w7_f01_ap06b_left_flank_epoch_id_isolation_preserves_displaced_q_and_kep
             q_end: qi(20),
             layer: VoiceLayer::Pulse,
             q_origin: qi(0),
+            ..Default::default()
         }],
         sparse_events: vec![],
     };
@@ -3580,6 +3637,7 @@ fn test_w7_f02_ap09bc_seed_base_from_keep_multi_epoch_interior_downbeat_and_micr
         resolves_epoch_id: None,
         weight: None,
         offset_us: 15_000,
+        ..Default::default()
     });
     let kept_off = apply_keep(
         &doc_off,
@@ -3799,6 +3857,7 @@ fn test_w7_f04_ap03_i64_min_max_overflow_bypasses_rejected_cleanly() {
         resolves_epoch_id: None,
         weight: None,
         offset_us: i64::MIN,
+        ..Default::default()
     });
     let errs_off = validate(&doc_off);
     assert!(errs_off.iter().any(|e| e.contains("offsetUs")));
@@ -3827,6 +3886,7 @@ fn test_w7_f04_ap03_i64_min_max_overflow_bypasses_rejected_cleanly() {
         resolves_epoch_id: None,
         weight: None,
         offset_us: 0,
+        ..Default::default()
     });
     assert!(
         validate(&doc_qmin)
@@ -3894,6 +3954,7 @@ fn test_w7_f05_ap07b_masked_break_span_under_keep_beats_preserves_continuous_cro
         junction_from_prev: Junction::SongStart,
     })];
     doc.base_l2 = BaseL2 {
+        sources: BTreeMap::new(),
         time_fields: vec![],
         motifs,
         instances: vec![MotifInstance {
@@ -3904,6 +3965,7 @@ fn test_w7_f05_ap07b_masked_break_span_under_keep_beats_preserves_continuous_cro
             q_end: qi(8),
             layer: VoiceLayer::Pulse,
             q_origin: qi(0),
+            ..Default::default()
         }],
         sparse_events: vec![],
     };

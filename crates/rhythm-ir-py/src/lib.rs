@@ -9,11 +9,13 @@ use rhythm_ir_core::{
     BaseL2, C5Patch, ClickMode, KeepLayer, KeepStage, L2Badge, RenderedGrammarV2, RhythmGrammarV2,
     TimelineElement, apply_keep_unchecked, canonical_signature as core_canonical_signature,
     check_invariants as core_check_invariants, classify_visual_tier as core_classify_visual_tier,
-    lint_gt_l2 as core_lint_gt_l2, migrate_v1_to_v2 as core_migrate_v1_to_v2,
+    derive_composite_grooves as core_derive_composite_grooves,
+    derive_variation_graph as core_derive_variation_graph, lint_gt_l2 as core_lint_gt_l2,
+    migrate_v1_to_v2 as core_migrate_v1_to_v2,
     project_audition_clicks as core_project_audition_clicks, render as core_render,
     render_unchecked as core_render_unchecked, reopen_keep as core_reopen_keep,
     seed_base_from_keep as core_seed_base_from_keep, shift_ir as core_shift_ir,
-    splice_c5_patch_unchecked, validate as core_validate,
+    splice_c5_patch_unchecked, validate as core_validate, validate_cnf as core_validate_cnf,
 };
 
 fn py_err(msg: impl Into<String>) -> PyErr {
@@ -200,9 +202,27 @@ fn migrate_v1_to_v2(v1_json: &str, factor_motifs: bool) -> PyResult<String> {
     serde_json::to_string(&doc).map_err(|e| py_err(e.to_string()))
 }
 
+#[pyfunction]
+fn validate_cnf(doc_json: &str) -> PyResult<Vec<String>> {
+    Ok(core_validate_cnf(&parse_doc(doc_json)?))
+}
+
+#[pyfunction]
+fn derive_composite_grooves(doc_json: &str) -> PyResult<String> {
+    serde_json::to_string(&core_derive_composite_grooves(&parse_doc(doc_json)?))
+        .map_err(|e| py_err(e.to_string()))
+}
+
+#[pyfunction]
+fn derive_variation_graph(doc_json: &str) -> PyResult<String> {
+    serde_json::to_string(&core_derive_variation_graph(&parse_doc(doc_json)?))
+        .map_err(|e| py_err(e.to_string()))
+}
+
 #[pymodule]
 fn ensomi_rhythm_ir(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(validate, m)?)?;
+    m.add_function(wrap_pyfunction!(validate_cnf, m)?)?;
     m.add_function(wrap_pyfunction!(render, m)?)?;
     m.add_function(wrap_pyfunction!(apply_keep, m)?)?;
     m.add_function(wrap_pyfunction!(reopen_keep, m)?)?;
@@ -215,5 +235,7 @@ fn ensomi_rhythm_ir(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(classify_visual_tier, m)?)?;
     m.add_function(wrap_pyfunction!(lint_gt_l2, m)?)?;
     m.add_function(wrap_pyfunction!(migrate_v1_to_v2, m)?)?;
+    m.add_function(wrap_pyfunction!(derive_composite_grooves, m)?)?;
+    m.add_function(wrap_pyfunction!(derive_variation_graph, m)?)?;
     Ok(())
 }

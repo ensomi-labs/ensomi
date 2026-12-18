@@ -6,7 +6,7 @@
 
 use crate::rational::{Frac128, MAX_Q_DEN, Rational, floor_half_up_f64};
 use crate::types::{
-    EpochGauge, FrozenCurveSegment, InterpMode, PulseEpoch, SwingSpec, TimeFieldSpan,
+    EpochGauge, FrozenCurveSegment, InterpMode, PulseEpoch, SwingPolicy, SwingSpec, TimeFieldSpan,
 };
 use std::collections::HashMap;
 
@@ -264,6 +264,20 @@ pub fn active_swing(
         }
     }
     best.map(|(_, _, sw)| sw)
+}
+
+/// Resolves per-stream / per-event `SwingPolicy` against narrowest enclosing `TimeFieldSpan.swing`.
+pub fn effective_swing(
+    sw_by_ep: &HashMap<String, Vec<(usize, TimeFieldSpan)>>,
+    eid: &str,
+    q: Rational,
+    policy: SwingPolicy,
+) -> Option<SwingSpec> {
+    match policy {
+        SwingPolicy::Inherit => active_swing(sw_by_ep, eid, q),
+        SwingPolicy::Straight => None,
+        SwingPolicy::Override(spec) => Some(spec),
+    }
 }
 
 /// Tight bounded rational `(q_floor, q_ceil)` bracketing `t_target` on `segs` with `gauge`.

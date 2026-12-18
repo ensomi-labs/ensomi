@@ -13,8 +13,8 @@ use crate::sha256::sha256_hex16;
 use crate::types::{
     Articulation, IR_V2_VERSION, InterpMode, InvariantReport, InvariantViolation,
     MAX_EVENT_OFFSET_US, MAX_L2_DIVISIONS, MAX_UNFOLDED_PERIOD_US, MIN_CROSS_KEEP_BEAT_SPACING_US,
-    MIN_UNFOLDED_PERIOD_US, Realization, RenderedGrammarV2, RhythmGrammarV2, Salience,
-    TimelineElement, VoiceLayer,
+    MIN_UNFOLDED_PERIOD_US, Realization, RenderedGrammarV2, RhythmGrammarV2, Salience, SwingPolicy,
+    SwingSpec, TimelineElement, VoiceLayer,
 };
 use serde::Serialize;
 use std::collections::HashSet;
@@ -429,6 +429,80 @@ pub fn validate_and_render(doc: &RhythmGrammarV2) -> Result<RenderedGrammarV2, V
 
     let min_swing = Rational::new_raw(9, 20).expect("9/20 valid");
     let max_swing = Rational::new_raw(4, 5).expect("4/5 valid");
+    let check_swing_spec = |sw: &SwingSpec, lbl: &str, errs: &mut Vec<String>| {
+        check_bounded_q(sw.ratio, || format!("{lbl}.ratio"), errs);
+        if sw.grid_div < 1
+            || sw.grid_div > MAX_L2_DIVISIONS
+            || sw.ratio < min_swing
+            || sw.ratio > max_swing
+        {
+            errs.push(format!("{lbl} invalid swing {sw:?}"));
+        }
+    };
+
+    let has_sources = !doc.base_l2.sources.is_empty();
+    for (sid, src) in &doc.base_l2.sources {
+        if sid.is_empty() || sid != &src.id {
+            errs.push(format!("sources key '{sid}' empty or != id '{}'", src.id));
+        }
+        for &ex_us in &src.anchor_exemplars_us {
+            if !(0 <= ex_us && ex_us <= dur) {
+                errs.push(format!(
+                    "source '{sid}' anchorExemplar {ex_us} out of [0, {dur}]"
+                ));
+            }
+        }
+    }
+    let check_emitter_attr = |lbl: &str,
+                              sid: Option<&str>,
+                              layer: Option<VoiceLayer>,
+                              pol: SwingPolicy,
+                              errs: &mut Vec<String>| {
+        if let Some(s) = sid {
+            if let Some(src) = doc.base_l2.sources.get(s) {
+                if let Some(l) = layer
+                    && !l.is_pulse()
+                    && l != src.role_layer
+                {
+                    errs.push(format!(
+                        "{lbl} explicit layer {l:?} contradicts source '{s}' roleLayer {:?}",
+                        src.role_layer
+                    ));
+                }
+            } else {
+                errs.push(format!("{lbl} references missing soundId '{s}'"));
+            }
+        } else if has_sources && layer.is_some_and(|l| !l.is_pulse()) {
+            errs.push(format!(
+                "unattributed {lbl} in source-attributed mode must use default pulse layer"
+            ));
+        }
+        if let SwingPolicy::Override(ref sw) = pol {
+            check_swing_spec(sw, &format!("{lbl}.swingPolicy"), errs);
+        }
+    };
+    for ov in &doc.overlays {
+        if let Some(ref fm) = ov.frozen_micro {
+            for (i, ev) in fm.events.iter().enumerate() {
+                check_emitter_attr(
+                    &format!("overlay '{}'.frozenMicro.events[{i}]", ov.id),
+                    ev.sound_id.as_deref(),
+                    None,
+                    ev.swing_policy,
+                    &mut errs,
+                );
+            }
+            for (i, b) in fm.badges.iter().enumerate() {
+                check_emitter_attr(
+                    &format!("overlay '{}'.frozenMicro.badges[{i}]", ov.id),
+                    b.sound_id.as_deref(),
+                    None,
+                    SwingPolicy::Inherit,
+                    &mut errs,
+                );
+            }
+        }
+    }
 
     let mut seen_tf_ids: HashSet<String> = HashSet::new();
     for (idx, tf) in doc.base_l2.time_fields.iter().enumerate() {
@@ -462,6 +536,12 @@ pub fn validate_and_render(doc: &RhythmGrammarV2) -> Result<RenderedGrammarV2, V
         if tf.q_start >= tf.q_end {
             errs.push(format!("timeField '{}' requires qStart < qEnd", tf.id));
         }
+        if has_sources && !tf.divisions.is_empty() {
+            errs.push(format!(
+                "timeField '{}' must have empty divisions in source-attributed mode (CNF-7)",
+                tf.id
+            ));
+        }
         if tf
             .divisions
             .iter()
@@ -474,20 +554,15 @@ pub fn validate_and_render(doc: &RhythmGrammarV2) -> Result<RenderedGrammarV2, V
             can_render = false;
         }
         if let Some(ref sw) = tf.swing {
-            check_bounded_q(
-                sw.ratio,
-                || format!("timeField '{}'.swing.ratio", tf.id),
-                &mut errs,
-            );
-            if sw.grid_div < 1
-                || sw.grid_div > MAX_L2_DIVISIONS
-                || sw.ratio < min_swing
-                || sw.ratio > max_swing
-            {
-                errs.push(format!("timeField '{}' invalid swing {sw:?}", tf.id));
-            }
+            check_swing_spec(sw, &format!("timeField '{}'.swing", tf.id), &mut errs);
         }
         for st in &tf.span_tuplets {
+            if has_sources && st.emit_ticks {
+                errs.push(format!(
+                    "timeField '{}' spanTuplet must have emitTicks=false in source-attributed mode (CNF-7)",
+                    tf.id
+                ));
+            }
             check_bounded_q(
                 st.span_beats,
                 || format!("timeField '{}'.spanTuplet.spanBeats", tf.id),
@@ -588,6 +663,13 @@ pub fn validate_and_render(doc: &RhythmGrammarV2) -> Result<RenderedGrammarV2, V
             || format!("instance '{}'.qOrigin", inst.id),
             &mut errs,
         );
+        check_emitter_attr(
+            &format!("instance '{}'", inst.id),
+            inst.sound_id.as_deref(),
+            Some(inst.layer),
+            inst.swing_policy,
+            &mut errs,
+        );
     }
 
     let mut seen_sp_ids: HashSet<String> = HashSet::new();
@@ -634,6 +716,13 @@ pub fn validate_and_render(doc: &RhythmGrammarV2) -> Result<RenderedGrammarV2, V
                 sev.id
             ));
         }
+        check_emitter_attr(
+            &format!("sparseEvent '{}'", sev.id),
+            sev.sound_id.as_deref(),
+            Some(sev.layer),
+            sev.swing_policy,
+            &mut errs,
+        );
     }
 
     for fp in &doc.point_locks.free_pins {
@@ -802,6 +891,7 @@ pub fn check_invariants(
                     (
                         e.at_us,
                         e.layer,
+                        e.sound_id.as_deref(),
                         &e.kind,
                         e.salience,
                         e.articulation,
@@ -817,6 +907,7 @@ pub fn check_invariants(
                     (
                         e.at_us,
                         e.layer,
+                        e.sound_id.as_deref(),
                         &e.kind,
                         e.salience,
                         e.articulation,
@@ -880,6 +971,7 @@ pub fn check_invariants(
                     e.at_us.saturating_sub(delta),
                     &e.kind,
                     e.layer,
+                    e.sound_id.as_deref(),
                     e.salience,
                     e.articulation,
                 )
@@ -888,7 +980,16 @@ pub fn check_invariants(
         let ev_orig: Vec<_> = ar
             .rhythm_events
             .iter()
-            .map(|e| (e.at_us, &e.kind, e.layer, e.salience, e.articulation))
+            .map(|e| {
+                (
+                    e.at_us,
+                    &e.kind,
+                    e.layer,
+                    e.sound_id.as_deref(),
+                    e.salience,
+                    e.articulation,
+                )
+            })
             .collect();
         if ev_shifted != ev_orig {
             violations.push(InvariantViolation {
@@ -905,23 +1006,25 @@ pub fn check_invariants(
     }
 }
 
-/// Rest-invariant 16-hex SHA-256 canonical signature (`F11` / `P13`), byte-identical to `poc_ir_v2.py`.
+/// Rest-invariant 16-hex SHA-256 canonical signature (`F09` / `F11` / `P13`).
+/// Strictly preserves the exact v2 5-tuple payload whenever `sources` is empty and no event
+/// carries `sound_id`, switching to the 6-tuple attributed payload only when sound attribution exists.
 pub fn canonical_signature(doc: &RhythmGrammarV2, scope_us: Option<(i64, i64)>) -> String {
     #[derive(Serialize)]
-    struct Payload<'a> {
+    struct Payload<E> {
         b: Vec<(i64, Option<bool>, Realization)>,
-        e: Vec<(i64, VoiceLayer, &'a str, Salience, Articulation)>,
+        e: Vec<E>,
     }
 
     let r = render_unchecked(doc);
     let (lo, hi) = scope_us.unwrap_or((0, doc.duration_us));
-    let b = r
+    let b: Vec<_> = r
         .beats
         .iter()
         .filter(|x| lo <= x.at_us && x.at_us <= hi)
         .map(|x| (x.at_us, x.downbeat, x.realization))
         .collect();
-    let e = r
+    let active_evs: Vec<_> = r
         .rhythm_events
         .iter()
         .filter(|x| {
@@ -929,18 +1032,46 @@ pub fn canonical_signature(doc: &RhythmGrammarV2, scope_us: Option<(i64, i64)>) 
                 && x.at_us <= hi
                 && !matches!(x.articulation, Articulation::Rest | Articulation::Mute)
         })
-        .map(|x| {
-            (
-                x.at_us,
-                x.layer,
-                x.kind.as_str(),
-                x.salience,
-                x.articulation,
-            )
-        })
         .collect();
+    let has_sound_id = !doc.base_l2.sources.is_empty()
+        || doc.base_l2.instances.iter().any(|i| i.sound_id.is_some())
+        || doc
+            .base_l2
+            .sparse_events
+            .iter()
+            .any(|s| s.sound_id.is_some())
+        || r.rhythm_events.iter().any(|x| x.sound_id.is_some());
 
-    let json_bytes = serde_json::to_vec(&Payload { b, e }).expect("payload serializes");
+    let json_bytes = if has_sound_id {
+        let e = active_evs
+            .iter()
+            .map(|x| {
+                (
+                    x.at_us,
+                    x.layer,
+                    x.sound_id.as_deref(),
+                    x.kind.as_str(),
+                    x.salience,
+                    x.articulation,
+                )
+            })
+            .collect();
+        serde_json::to_vec(&Payload { b, e }).expect("payload serializes")
+    } else {
+        let e = active_evs
+            .iter()
+            .map(|x| {
+                (
+                    x.at_us,
+                    x.layer,
+                    x.kind.as_str(),
+                    x.salience,
+                    x.articulation,
+                )
+            })
+            .collect();
+        serde_json::to_vec(&Payload { b, e }).expect("payload serializes")
+    };
     sha256_hex16(&json_bytes)
 }
 

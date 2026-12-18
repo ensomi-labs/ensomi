@@ -7,12 +7,15 @@ use ensomi_rhythm_ir::{
     BaseL2, C5Patch, ClickMode, JS_MAX_SAFE_INT, KeepLayer, KeepStage, L2Badge, RenderedGrammarV2,
     RhythmGrammarV2, TimelineElement, apply_keep as core_apply_keep, apply_keep_unchecked,
     canonical_signature as core_canonical_signature, check_invariants as core_check_invariants,
-    classify_visual_tier as core_classify_visual_tier, lint_gt_l2 as core_lint_gt_l2,
+    classify_visual_tier as core_classify_visual_tier,
+    derive_composite_grooves as core_derive_composite_grooves,
+    derive_variation_graph as core_derive_variation_graph, lint_gt_l2 as core_lint_gt_l2,
     migrate_v1_to_v2 as core_migrate_v1_to_v2,
     project_audition_clicks as core_project_audition_clicks, render as core_render,
     render_unchecked as core_render_unchecked, reopen_keep as core_reopen_keep,
     seed_base_from_keep as core_seed_base_from_keep, shift_ir as core_shift_ir,
     splice_c5_patch as core_splice_c5_patch, splice_c5_patch_unchecked, validate as core_validate,
+    validate_cnf as core_validate_cnf,
 };
 use wasm_bindgen::prelude::*;
 
@@ -252,4 +255,21 @@ pub fn lint_gt_l2(doc_json: &str) -> Result<String, JsError> {
 pub fn migrate_v1_to_v2(v1_json: &str, factor_motifs: Option<bool>) -> Result<String, JsError> {
     let doc = core_migrate_v1_to_v2(v1_json, factor_motifs.unwrap_or(true)).map_err(err)?;
     serde_json::to_string(&doc).map_err(|e| err(e.to_string()))
+}
+
+#[wasm_bindgen(js_name = validateCnf)]
+pub fn validate_cnf(doc_json: &str) -> Result<String, JsError> {
+    serde_json::to_string(&core_validate_cnf(&parse_doc(doc_json)?)).map_err(|e| err(e.to_string()))
+}
+
+#[wasm_bindgen(js_name = deriveCompositeGrooves)]
+pub fn derive_composite_grooves(doc_json: &str) -> Result<String, JsError> {
+    serde_json::to_string(&core_derive_composite_grooves(&parse_doc(doc_json)?))
+        .map_err(|e| err(e.to_string()))
+}
+
+#[wasm_bindgen(js_name = deriveVariationGraph)]
+pub fn derive_variation_graph(doc_json: &str) -> Result<String, JsError> {
+    serde_json::to_string(&core_derive_variation_graph(&parse_doc(doc_json)?))
+        .map_err(|e| err(e.to_string()))
 }

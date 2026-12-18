@@ -13,14 +13,15 @@
 
 use crate::curve::{
     active_epoch_q_bounds, active_swing, build_swing_index, compute_epoch_segments,
-    eval_epoch_segs_us, eval_segment_us, swing_warp_frac, time_to_q_bounds_on_segs,
+    effective_swing, eval_epoch_segs_us, eval_segment_us, swing_warp_frac,
+    time_to_q_bounds_on_segs,
 };
 use crate::rational::{Frac128, Rational, gcd_u64, us_to_sample};
 use crate::types::{
     Articulation, BadgeKind, EpochGauge, EpochSummary, FrozenCurveSegment, InterpMode, Junction,
     KeepLayer, KeepOverlay, L2Badge, MAX_L2_DIVISIONS, PulseEpoch, Realization, RenderedBeat,
-    RenderedGrammarV2, RenderedRhythmEvent, RhythmGrammarV2, Salience, SwingSpec, TimeWindow,
-    TimelineElement, VoiceLayer,
+    RenderedGrammarV2, RenderedRhythmEvent, RhythmGrammarV2, Salience, SwingPolicy, SwingSpec,
+    TimeWindow, TimelineElement, VoiceLayer,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -139,6 +140,7 @@ fn merge_badges(badges: Vec<L2Badge>) -> Vec<L2Badge> {
         has_tuplet: bool,
         has_pchip_warp: bool,
         layer: Option<VoiceLayer>,
+        sound_id: Option<String>,
     }
 
     let mut grouped: HashMap<BadgeKey, Vec<(i64, i64)>> = HashMap::new();
@@ -157,6 +159,7 @@ fn merge_badges(badges: Vec<L2Badge>) -> Vec<L2Badge> {
             has_tuplet: b.has_tuplet,
             has_pchip_warp: b.has_pchip_warp,
             layer: b.layer,
+            sound_id: b.sound_id,
         };
         meta_map.entry(key.clone()).or_insert(b.swing_ratio);
         grouped.entry(key).or_default().push(b.range_us);
@@ -177,6 +180,7 @@ fn merge_badges(badges: Vec<L2Badge>) -> Vec<L2Badge> {
                 has_tuplet: key.has_tuplet,
                 has_pchip_warp: key.has_pchip_warp,
                 layer: key.layer,
+                sound_id: key.sound_id.clone(),
             });
         }
     }
@@ -186,6 +190,7 @@ fn merge_badges(badges: Vec<L2Badge>) -> Vec<L2Badge> {
             .cmp(&b.range_us.0)
             .then_with(|| a.range_us.1.cmp(&b.range_us.1))
             .then_with(|| a.source_id.cmp(&b.source_id))
+            .then_with(|| a.sound_id.cmp(&b.sound_id))
             .then_with(|| a.kind.cmp(&b.kind))
     });
     out
@@ -615,15 +620,26 @@ pub fn render_unchecked(doc: &RhythmGrammarV2) -> RenderedGrammarV2 {
 
     let sw_by_ep = build_swing_index(&doc.base_l2.time_fields);
 
+    let resolve_layer = |explicit_layer: VoiceLayer, sound_id: Option<&str>| -> VoiceLayer {
+        if let Some(sid) = sound_id
+            && let Some(src) = doc.base_l2.sources.get(sid)
+        {
+            src.role_layer
+        } else {
+            explicit_layer
+        }
+    };
+
     // Stage 1: Evaluate winning micro events & masked L2 badges
     let mut base_evs: Vec<RenderedRhythmEvent> = Vec::new();
     let mut badges: Vec<L2Badge> = Vec::new();
 
-    // F08: SparseRhythmEvent shadows MotifInstance at (epochId, layer, q)
-    let mut sparse_override_keys: HashSet<(&str, VoiceLayer, Rational)> = HashSet::new();
+    // F08 & CNF-1': SparseRhythmEvent shadows MotifInstance per (epochId, soundId, layer, q)
+    let mut sparse_override_keys: HashSet<(&str, Option<&str>, VoiceLayer, Rational)> =
+        HashSet::new();
     for sev in &doc.base_l2.sparse_events {
         if ep_map.contains_key(&sev.epoch_id) || frozen_ep_ids.contains(&sev.epoch_id) {
-            let sw = active_swing(&sw_by_ep, &sev.epoch_id, sev.q);
+            let sw = effective_swing(&sw_by_ep, &sev.epoch_id, sev.q, sev.swing_policy);
             let t_chk = eval_q_with_beat_overlays(
                 &sev.epoch_id,
                 sev.q,
@@ -637,7 +653,13 @@ pub fn render_unchecked(doc: &RhythmGrammarV2) -> RenderedGrammarV2 {
             if let Some(t0) = t_chk
                 && owner_index(&doc.overlays, KeepLayer::Micro, t0).is_none()
             {
-                sparse_override_keys.insert((sev.epoch_id.as_str(), sev.layer, sev.q));
+                let eff_layer = resolve_layer(sev.layer, sev.sound_id.as_deref());
+                sparse_override_keys.insert((
+                    sev.epoch_id.as_str(),
+                    sev.sound_id.as_deref(),
+                    eff_layer,
+                    sev.q,
+                ));
             }
         }
     }
@@ -649,6 +671,8 @@ pub fn render_unchecked(doc: &RhythmGrammarV2) -> RenderedGrammarV2 {
                    q: Rational,
                    kind: &str,
                    layer: VoiceLayer,
+                   sound_id: Option<&str>,
+                   sw_pol: SwingPolicy,
                    sal: Salience,
                    art: Articulation,
                    res_eid: Option<&str>,
@@ -696,6 +720,8 @@ pub fn render_unchecked(doc: &RhythmGrammarV2) -> RenderedGrammarV2 {
             sample: us_to_sample(t_us, sr),
             kind: kind.to_string(),
             layer,
+            sound_id: sound_id.map(str::to_string),
+            swing_policy: sw_pol,
             salience: sal,
             articulation: art,
             resolves_beat_q: eff_res_q,
@@ -772,6 +798,8 @@ pub fn render_unchecked(doc: &RhythmGrammarV2) -> RenderedGrammarV2 {
                                 qp,
                                 &kt,
                                 VoiceLayer::Counter,
+                                None,
+                                SwingPolicy::Inherit,
                                 Salience::Normal,
                                 Articulation::Hit,
                                 None,
@@ -829,6 +857,8 @@ pub fn render_unchecked(doc: &RhythmGrammarV2) -> RenderedGrammarV2 {
                             qp,
                             &ks,
                             VoiceLayer::Counter,
+                            None,
+                            SwingPolicy::Inherit,
                             Salience::Ghost,
                             Articulation::Hit,
                             None,
@@ -869,6 +899,7 @@ pub fn render_unchecked(doc: &RhythmGrammarV2) -> RenderedGrammarV2 {
                 has_tuplet: !tf.span_tuplets.is_empty(),
                 has_pchip_warp: has_pchip,
                 layer: None,
+                sound_id: None,
             });
         }
     }
@@ -884,6 +915,7 @@ pub fn render_unchecked(doc: &RhythmGrammarV2) -> RenderedGrammarV2 {
         if md.length_q.num() <= 0 {
             continue;
         }
+        let inst_layer = resolve_layer(inst.layer, inst.sound_id.as_deref());
         let q_ep_min = cur_info.q_min;
         let prev_ref = prev_cont_map.get(&inst.epoch_id);
         let has_neg_ant_to_0 = md.events.iter().any(|me| {
@@ -979,7 +1011,8 @@ pub fn render_unchecked(doc: &RhythmGrammarV2) -> RenderedGrammarV2 {
                             if !sparse_override_keys.is_empty()
                                 && sparse_override_keys.contains(&(
                                     prev.id.as_str(),
-                                    inst.layer,
+                                    inst.sound_id.as_deref(),
+                                    inst_layer,
                                     q_on_prev,
                                 ))
                             {
@@ -992,14 +1025,17 @@ pub fn render_unchecked(doc: &RhythmGrammarV2) -> RenderedGrammarV2 {
                                 Some(rq) if rq >= q_ep_min => Some(inst.epoch_id.as_str()),
                                 _ => None,
                             };
-                            let sw = active_swing(&sw_by_ep, &prev.id, q_on_prev);
+                            let sw =
+                                effective_swing(&sw_by_ep, &prev.id, q_on_prev, inst.swing_policy);
                             emit_ev(
                                 &mut base_evs,
                                 &inst.id,
                                 &prev.id,
                                 q_on_prev,
                                 "rhythm",
-                                inst.layer,
+                                inst_layer,
+                                inst.sound_id.as_deref(),
+                                inst.swing_policy,
                                 me.salience,
                                 me.articulation,
                                 res_eid,
@@ -1020,21 +1056,28 @@ pub fn render_unchecked(doc: &RhythmGrammarV2) -> RenderedGrammarV2 {
                         continue;
                     }
                     if !sparse_override_keys.is_empty()
-                        && sparse_override_keys.contains(&(inst.epoch_id.as_str(), inst.layer, qp))
+                        && sparse_override_keys.contains(&(
+                            inst.epoch_id.as_str(),
+                            inst.sound_id.as_deref(),
+                            inst_layer,
+                            qp,
+                        ))
                     {
                         continue;
                     }
                     let res_q = me.resolves_dq.and_then(|rdq| {
                         Rational::from_frac_bounded(orig_f + rdq.to_frac128()).ok()
                     });
-                    let sw = active_swing(&sw_by_ep, &inst.epoch_id, qp);
+                    let sw = effective_swing(&sw_by_ep, &inst.epoch_id, qp, inst.swing_policy);
                     emit_ev(
                         &mut base_evs,
                         &inst.id,
                         &inst.epoch_id,
                         qp,
                         "rhythm",
-                        inst.layer,
+                        inst_layer,
+                        inst.sound_id.as_deref(),
+                        inst.swing_policy,
                         me.salience,
                         me.articulation,
                         None,
@@ -1049,11 +1092,11 @@ pub fn render_unchecked(doc: &RhythmGrammarV2) -> RenderedGrammarV2 {
             }
         }
 
-        let sw_eff = active_swing(&sw_by_ep, &inst.epoch_id, inst.q_start);
+        let sw_eff = effective_swing(&sw_by_ep, &inst.epoch_id, inst.q_start, inst.swing_policy);
         let has_pchip = pchip_map.get(&inst.epoch_id).copied().unwrap_or(false);
         let mut tags = vec![
             format!("Motif:{}", inst.motif_id),
-            format!("Layer:{}", inst.layer.as_str()),
+            format!("Layer:{}", inst_layer.as_str()),
         ];
         if let Some(ref sw) = sw_eff
             && sw.ratio != half_q
@@ -1085,20 +1128,24 @@ pub fn render_unchecked(doc: &RhythmGrammarV2) -> RenderedGrammarV2 {
                 swing_ratio: sw_eff.map(|s| s.ratio.to_f64()),
                 has_tuplet: false,
                 has_pchip_warp: has_pchip,
-                layer: Some(inst.layer),
+                layer: Some(inst_layer),
+                sound_id: inst.sound_id.clone(),
             });
         }
     }
 
     for sev in &doc.base_l2.sparse_events {
-        let sw = active_swing(&sw_by_ep, &sev.epoch_id, sev.q);
+        let sev_layer = resolve_layer(sev.layer, sev.sound_id.as_deref());
+        let sw = effective_swing(&sw_by_ep, &sev.epoch_id, sev.q, sev.swing_policy);
         emit_ev(
             &mut base_evs,
             &sev.id,
             &sev.epoch_id,
             sev.q,
             "rhythm",
-            sev.layer,
+            sev_layer,
+            sev.sound_id.as_deref(),
+            sev.swing_policy,
             sev.salience,
             sev.articulation,
             sev.resolves_epoch_id.as_deref(),
@@ -1138,6 +1185,7 @@ pub fn render_unchecked(doc: &RhythmGrammarV2) -> RenderedGrammarV2 {
         a.1.at_us
             .cmp(&b.1.at_us)
             .then_with(|| b.1.layer.priority().cmp(&a.1.layer.priority()))
+            .then_with(|| a.1.sound_id.cmp(&b.1.sound_id))
             .then_with(|| a.1.kind.cmp(&b.1.kind))
             .then_with(|| b.1.salience.priority().cmp(&a.1.salience.priority()))
             .then_with(|| b.1.weight.total_cmp(&a.1.weight))
@@ -1148,6 +1196,7 @@ pub fn render_unchecked(doc: &RhythmGrammarV2) -> RenderedGrammarV2 {
         if let Some(prev) = winning_evs.last()
             && prev.at_us == ev.at_us
             && prev.layer == ev.layer
+            && prev.sound_id == ev.sound_id
             && prev.kind == ev.kind
         {
             continue;
