@@ -21,7 +21,7 @@ Design principles covering raw-music-only research grounding, genre and DAW prod
 
 ## Formal Specification & Verification
 
-`spec/scheduler.qnt` and `spec/kernel.qnt` formalize the v2 epistemic state algebra, 3-layer Offer ontology, batch Offer DAG, 4-kind bar snapping, decoupled layer revisions, reversible `retract`/`unretract`, and parked-optional `SoundsNode` DAG scheduler in [Quint](https://quint-lang.org/), replayed step-by-step against the TypeScript kernel via ITF traces in `test/itf-runner.test.ts`. Note that TS-side `unreject_offers` (`applyUnrejectOffersInState` / `session.unrejectOffers`) is currently TypeScript-only ahead of Quint `QJournalEntry` sync.
+`spec/scheduler.qnt` formalizes async DAG concurrency, lane cancellation, generation fencing, and cache invalidation races, while `spec/kernel.qnt` formalizes the abstract epistemic lock (`None | Observe | Clamp`, region `Keep`), challenge-gated offer lifecycle, and append-only journal `undo`/`redo`/`retract`/`unretract` commutativity and monotonic revision protocol in [Quint](https://quint-lang.org/). Deterministic entity geometry and bar-snapping invariants live in TypeScript unit tests, and both Quint protocol specs replay step-by-step against `createKernelSession` via ITF traces in `test/itf-runner.test.ts`.
 
 ```bash
 npm run check
