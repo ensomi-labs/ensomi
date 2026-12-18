@@ -1,6 +1,7 @@
 # `ensomi` Agent Guide
 
 Workspace rules, model routing, and T3 orchestration: [`../AGENTS.md`](../AGENTS.md) and [`../docs/t3code.md`](../docs/t3code.md).
+Rhythm design principles, genre/DAW priors, evaluation contract, and GT provenance: [`docs/rhythm-principles.md`](docs/rhythm-principles.md).
 
 ## Scope & Verification
 

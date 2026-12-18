@@ -10,6 +10,8 @@ It deliberately sits **underneath** two higher-level layers (in progress, not ye
 - **Rhythm-Grammar IR (`KeyframeWarpIR` + `MicroSpan` + `anchored | virtual` realization)** — structured factorized rhythm-grammar representation for unfolded macro warp, discontinuities, subdivisions, continuous swing, and groupings, replacing naive BPM / 1D-curve beat tracking.
 - **Human Intent Interpretation Layer** — lifts raw UI edits, `recentEdits` diffs, and `observe`/`clamp` marks into typed soft constraints across rhythm-grammar subspaces, rather than treating pointwise `ConstraintIR` entries as literal 1D curve wells.
 
+Design principles covering raw-music-only research grounding, genre and DAW production workflow priors, musician legibility, evaluation axes, and GT provenance live in [`docs/rhythm-principles.md`](docs/rhythm-principles.md).
+
 ## Architecture
 
 1. **Types, 3-Layer Offer Ontology & Low-Level Constraint IR (`src/types/`)** — Zero-cost branded microsecond scalars (`Us`, `SampleIndex`, `Revision`, `TxId`, `EntityId<K>`), factual `Provenance` (`import | rule | user | offer`), parameter-free `ConstraintIntent` (`observe | clamp`) for epistemic protection & UI edit doors (plus parked facet-scoped `Sound` intents), pure point `Unbeat`, 3-layer `OfferProposal` -> `OfferGroup` -> atomic `Offer` ontology, counterfactual `RecentEdit` / `EntityDiff`, and the 4-form raw entity `ConstraintIR` (`observe`, `clamp`, `forbid`, `freeze`).
