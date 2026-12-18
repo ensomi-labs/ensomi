@@ -1,0 +1,17 @@
+[package]
+name = "ensomi-rhythm-ir-wasm"
+description = "WebAssembly binding for ensomi-rhythm-ir (rhythm-grammar-ir.v2)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+ensomi-rhythm-ir = { path = "../rhythm-ir" }
+js-sys = "0.3"
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
+wasm-bindgen = "=0.2.129"
