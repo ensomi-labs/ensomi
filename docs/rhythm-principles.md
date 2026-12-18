@@ -58,4 +58,5 @@ Before trusting any score or ground truth:
 ### Layer 4 — Human Ear Authority & Co-Evolving Meta-Feedback
 
 - **Final ground truth:** The human ear (via `/tempo` and zero-phase `1.0×` / `0.5×` multi-timbre or per-source audition on high-risk slices) is the sovereign authority on musical truth.
+- **Audition & verification interfaces:** Prefer building all listening and ear-verification interfaces on `/tempo` (`beatmap-lens`). Keep temporary or experimental audition interfaces on an isolated branch and worktree so mainline `beatmap-lens` stays unaffected.
 - **Closed meta-evolution loop:** Every human audit updates GT `verification_status`, updates or prunes the line-capped listening error reference library (human feedback only), and feeds back into Layers 0–3 whenever the human catches a defect that lower layers missed.
