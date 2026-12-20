@@ -4,6 +4,8 @@
 
 Ensomi's fine-grained rhythm representation must be practically useful to professional musicians, producers, and arrangers. A rhythm analysis output must be something a trained musician can read, hear, perceive, and understand—exposing the track's actual metrical frame, groove feel, phrase structure, variations, and rhythm-contributing sound classes rather than an opaque cloud of isolated onset timestamps.
 
+- **Objective ordering (correctness first, efficiency second):** Musical correctness and precision strictly precede speed and recall. When acoustic or structural evidence is insufficient, the system abstains rather than emitting low-confidence clutter, phantom tracks, or noisy proposals; latency optimizations must never weaken correctness or perceptual fidelity.
+
 ## 2. Raw-Music-Only Empirical Grounding
 
 All rhythm modeling, corpus analysis, prior discovery, IR primitive design, and evaluation rely strictly on **raw music audio** and **human ear-verified musical ground truth** on real recordings.
@@ -23,6 +25,15 @@ The objective of rhythmic source modeling is **identifying distinct sounds that 
 
 - Sound classes are song-local and open-vocabulary, adapting during single-song inference from the audio, current solver state, and human-in-the-loop (HITL) hints.
 - Separating or grouping rhythm-contributing sounds in dense polyphonic mixes is genuinely hard: a single human click will often not recover every occurrence of a sound across a song. The system must accept and effectively consume **multiple incremental hints** (positive examples, negative corrections, equivalence/separation cues) rather than assuming one-shot extraction.
+
+### Perceptual Architecture & In-Song Musical Memory
+
+Rhythm-event understanding over dense mastered polyphony separates three complementary responsibilities while keeping all solver classes anonymous (`sound_id`, zero nominal instrument taxonomy):
+
+1. **High-rate physical auditory front-end:** Localizes attacks to millisecond precision, resolves per-band forward masking and crescendo dynamics, and tracks rapid envelope modulation streams without closed-set distribution shift.
+2. **Contextual audio representation:** Operates over multi-second receptive fields to separate continuous articulatory or harmonic streams from impulsive rhythmic landings, preserve pitch-invariant timbral equivalence, and interpret nonlinear mastering compression. Open-licensed pretrained models may serve as local read-only research probes; shipping weights must satisfy Ensomi's licensing, copyright, and runtime latency constraints. Coarse-frame contextual encoders must not replace millisecond-precision onset localization.
+3. **In-song musical memory:** Extracts recurring song-specific sound prototypes (both rhythmic voices and recurring non-rhythmic streams such as continuous vocals or pads) from sparse, low-masking passages of the same recording and reuses them to disambiguate dense or occluded sections.
+4. **Conditional inference without waveform separation:** Ad-hoc subtractive DSP gain reduction and isolated waveform reconstruction are excluded. Learned conditional inference heads (such as prompt-conditioned decoders or conditional flow matching) conditioned on audio representations, in-song memory, and human hints are permitted strictly for explaining, grouping, and analyzing rhythm-landing events.
 
 ## 4. Multi-Layer Epistemic Evaluation Contract
 
@@ -56,6 +67,9 @@ Before trusting any score or ground truth:
 - **Epistemic locks, locality, and honest ambiguity:** `Keep` and `FreePin` hold `0 µs` invariance; `undo`/`retract` leave `0` residue; bounded-scope edits (`C5`) do not destabilize untouched sections; syncopated `observe` taps are not forced onto integer beats; rejected readings (`Tabu`) do not return; genuine perceptual ambiguity remains visible via `OfferGroup` within interactive latency budgets.
 - **Paused/static precision placement (no live tapping during playback):** Human beat and event authoring (including Exemplar Cell sculpting) uses manual precision placement while playback is paused/static rather than tapping along with live playback, avoiding motor jitter error from the start.
 - **Unified L1+L2 audio-time-anchored intent seam:** All human edits operate directly on continuous audio time (`at_us`, never frozen pre-picked slot indices) through one strictly validated, fail-fast schema shared across metrical pulse and anonymous sound-class inference (`400`/`ValueError` on unknown ops; never silent no-op drops).
+- **Epistemic commitment vs. exact coordinates:** Under paused/static precision placement, placed timestamps are exact unless the user invokes snap assistance. Hard vs. soft intent separates **epistemic commitment** (`Keep` = immutable ear-verified lock with `0 µs` drift) from **unlocked active hints** (high-weight inference evidence that stays revisable until locked); single heuristic clicks or model-inferred matches must not silently convert into hard locks.
+- **First-class counterfactual edits:** Pairwise corrections (`before -> after`, such as moving a misattributed event off a distractor onto the true attack or merging pitch-shifted realizations) carry positive target, hard in-song negative, and decision-boundary supervision simultaneously, and must enter inference as structured contrasts rather than isolated point toggles.
+- **Cumulative song memory with recency-focused offers:** Unretracted hints and in-song sound memory accumulate across the whole track without forgetting earlier verified structure (`inv_journal_commutativity`). Recent edits (typically the latest 1–3 counterfactual edits) guide proposal prioritization and contrastive focus only—never truncating song history. Every `Offer` requires preview, explicit confirmation, supports partial/segmented acceptance, and abstains under low confidence.
 
 ### Layer 4 — Human Ear Authority & Co-Evolving Meta-Feedback
 
